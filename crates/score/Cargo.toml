@@ -1,0 +1,11 @@
+[package]
+name = "cc-score"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+
+[dev-dependencies]
+proptest = "1.12.0"

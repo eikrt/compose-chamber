@@ -1,0 +1,367 @@
+//! Composition → Tracks → Segments → Notes.
+//!
+//! Snapshots share structure: a `Composition` clone copies only a few `Arc`s, and an
+//! edit copies just the track and segment it touches.
+
+use crate::time::{MeterMap, TempoMap, Tick};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Identity of a track, segment or note. `Id::NEW` asks the command that inserts the
+/// object to assign a fresh one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Id(pub u64);
+
+impl Id {
+    pub const NEW: Id = Id(0);
+}
+
+/// How a pitch is written: C♯ and D♭ are the same key but different spellings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Spelling {
+    /// 0 = C … 6 = B.
+    pub step: u8,
+    /// Semitones of alteration, -2 (double flat) to 2 (double sharp).
+    pub alter: i8,
+}
+
+impl Spelling {
+    /// A neutral spelling for a MIDI key: C C♯ D E♭ E F F♯ G A♭ A B♭ B.
+    pub fn default_for(pitch: u8) -> Spelling {
+        const TABLE: [(u8, i8); 12] = [
+            (0, 0), (0, 1), (1, 0), (2, -1), (2, 0), (3, 0),
+            (3, 1), (4, 0), (5, -1), (5, 0), (6, -1), (6, 0),
+        ];
+        let (step, alter) = TABLE[(pitch % 12) as usize];
+        Spelling { step, alter }
+    }
+
+    /// Pitch class (0–11) this spelling denotes.
+    pub fn pitch_class(self) -> u8 {
+        const NATURAL: [i8; 7] = [0, 2, 4, 5, 7, 9, 11];
+        (NATURAL[self.step as usize % 7] + self.alter).rem_euclid(12) as u8
+    }
+
+    /// Octave number (middle C = C4) of `pitch` when written with this spelling.
+    pub fn octave(self, pitch: u8) -> i8 {
+        const NATURAL: [i16; 7] = [0, 2, 4, 5, 7, 9, 11];
+        let natural = pitch as i16 - self.alter as i16 - NATURAL[self.step as usize % 7];
+        (natural.div_euclid(12) - 1) as i8
+    }
+
+    pub fn name(self) -> String {
+        let letter = ['C', 'D', 'E', 'F', 'G', 'A', 'B'][self.step as usize % 7];
+        let acc = match self.alter {
+            -2 => "𝄫",
+            -1 => "♭",
+            1 => "♯",
+            2 => "𝄪",
+            _ => "",
+        };
+        format!("{letter}{acc}")
+    }
+}
+
+/// A note. Times are relative to the start of its segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: Id,
+    /// Performed start and duration: what is played.
+    pub start: Tick,
+    pub dur: Tick,
+    /// MIDI key, 0–127.
+    pub pitch: u8,
+    /// MIDI velocity, 1–127.
+    pub vel: u8,
+    /// Notated start and duration: what is written on the staff.
+    pub n_start: Tick,
+    pub n_dur: Tick,
+    pub spelling: Spelling,
+}
+
+impl Note {
+    /// A note whose notated time equals its performed time, with the default spelling.
+    pub fn new(start: Tick, dur: Tick, pitch: u8, vel: u8) -> Note {
+        Note {
+            id: Id::NEW,
+            start,
+            dur,
+            pitch,
+            vel,
+            n_start: start,
+            n_dur: dur,
+            spelling: Spelling::default_for(pitch),
+        }
+    }
+
+    pub fn end(&self) -> Tick {
+        self.start + self.dur
+    }
+
+    /// Move in time and pitch, keeping notated time alongside and respelling if the
+    /// pitch changed.
+    pub fn shifted(mut self, dt: Tick, semitones: i32) -> Note {
+        self.start += dt;
+        self.n_start += dt;
+        if semitones != 0 {
+            self.pitch = (self.pitch as i32 + semitones).clamp(0, 127) as u8;
+            self.spelling = Spelling::default_for(self.pitch);
+        }
+        self
+    }
+
+    pub(crate) fn sort_key(&self) -> (Tick, u8, Id) {
+        (self.start, self.pitch, self.id)
+    }
+
+    pub(crate) fn sanitize(&mut self) {
+        self.dur = self.dur.max(1);
+        self.n_dur = self.n_dur.max(1);
+        self.pitch = self.pitch.min(127);
+        self.vel = self.vel.clamp(1, 127);
+        if self.spelling.pitch_class() != self.pitch % 12 || self.spelling.step > 6 {
+            self.spelling = Spelling::default_for(self.pitch);
+        }
+    }
+}
+
+/// A stretch of notes on a track.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Segment {
+    pub id: Id,
+    pub name: String,
+    /// Position on the track.
+    pub start: Tick,
+    /// Length of one pass. Notes starting at or after this are not played.
+    pub len: Tick,
+    /// Extra passes played straight after the first.
+    pub repeats: u32,
+    /// Sorted by `(start, pitch, id)`.
+    pub(crate) notes: Arc<Vec<Note>>,
+}
+
+impl Segment {
+    pub fn new(name: impl Into<String>, start: Tick, len: Tick) -> Segment {
+        Segment {
+            id: Id::NEW,
+            name: name.into(),
+            start,
+            len: len.max(1),
+            repeats: 0,
+            notes: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Build a segment with notes. Ids are assigned when the segment is added.
+    pub fn with_notes(mut self, mut notes: Vec<Note>) -> Segment {
+        for n in &mut notes {
+            n.sanitize();
+        }
+        notes.sort_by_key(Note::sort_key);
+        self.notes = Arc::new(notes);
+        self
+    }
+
+    pub fn notes(&self) -> &[Note] {
+        &self.notes
+    }
+
+    pub fn note(&self, id: Id) -> Option<&Note> {
+        self.notes.iter().find(|n| n.id == id)
+    }
+
+    /// End on the track, including repeats.
+    pub fn end(&self) -> Tick {
+        self.start + self.len * (self.repeats as Tick + 1)
+    }
+
+    pub(crate) fn notes_mut(&mut self) -> &mut Vec<Note> {
+        Arc::make_mut(&mut self.notes)
+    }
+
+    pub(crate) fn sort(&mut self) {
+        self.notes_mut().sort_by_key(Note::sort_key);
+    }
+}
+
+/// What makes a track sound.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Instrument {
+    #[default]
+    None,
+    SoundFont {
+        /// `None` uses the application's default SoundFont.
+        path: Option<PathBuf>,
+        /// 0–127 melodic banks, 128 percussion.
+        bank: u8,
+        program: u8,
+    },
+}
+
+impl Instrument {
+    pub fn general_midi(program: u8) -> Instrument {
+        Instrument::SoundFont { path: None, bank: 0, program }
+    }
+
+    pub fn drums() -> Instrument {
+        Instrument::SoundFont { path: None, bank: 128, program: 0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: Id,
+    pub name: String,
+    pub instrument: Instrument,
+    /// Linear gain.
+    pub gain: f32,
+    /// -1 (left) to 1 (right).
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+    pub(crate) segments: Vec<Arc<Segment>>,
+}
+
+impl Track {
+    pub fn new(name: impl Into<String>, instrument: Instrument) -> Track {
+        Track {
+            id: Id::NEW,
+            name: name.into(),
+            instrument,
+            gain: 1.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            segments: Vec::new(),
+        }
+    }
+
+    pub fn with_segment(mut self, segment: Segment) -> Track {
+        self.segments.push(Arc::new(segment));
+        self
+    }
+
+    pub fn segments(&self) -> &[Arc<Segment>] {
+        &self.segments
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Composition {
+    pub(crate) tracks: Vec<Arc<Track>>,
+    pub(crate) tempo: Arc<TempoMap>,
+    pub(crate) meter: Arc<MeterMap>,
+    pub(crate) next_id: u64,
+}
+
+impl Default for Composition {
+    fn default() -> Self {
+        Composition {
+            tracks: Vec::new(),
+            tempo: Arc::new(TempoMap::default()),
+            meter: Arc::new(MeterMap::default()),
+            next_id: 1,
+        }
+    }
+}
+
+impl Composition {
+    pub fn tracks(&self) -> &[Arc<Track>] {
+        &self.tracks
+    }
+
+    pub fn tempo(&self) -> &TempoMap {
+        &self.tempo
+    }
+
+    pub fn meter(&self) -> &MeterMap {
+        &self.meter
+    }
+
+    pub fn track(&self, id: Id) -> Option<&Arc<Track>> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn track_index(&self, id: Id) -> Option<usize> {
+        self.tracks.iter().position(|t| t.id == id)
+    }
+
+    /// `(track index, segment index)` of a segment.
+    pub fn locate_segment(&self, id: Id) -> Option<(usize, usize)> {
+        self.tracks.iter().enumerate().find_map(|(ti, t)| {
+            t.segments.iter().position(|s| s.id == id).map(|si| (ti, si))
+        })
+    }
+
+    pub fn segment(&self, id: Id) -> Option<&Arc<Segment>> {
+        self.locate_segment(id).map(|(ti, si)| &self.tracks[ti].segments[si])
+    }
+
+    /// Tick at which the last segment ends.
+    pub fn end(&self) -> Tick {
+        self.tracks
+            .iter()
+            .flat_map(|t| t.segments.iter())
+            .map(|s| s.end())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn note_count(&self) -> usize {
+        self.tracks.iter().flat_map(|t| t.segments.iter()).map(|s| s.notes.len()).sum()
+    }
+
+    pub(crate) fn fresh_id(&mut self) -> Id {
+        let id = Id(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    /// Give ids to a segment and its notes where they are `Id::NEW`.
+    pub(crate) fn adopt_segment(&mut self, seg: &mut Segment) {
+        if seg.id == Id::NEW {
+            seg.id = self.fresh_id();
+        }
+        if seg.notes.iter().any(|n| n.id == Id::NEW) {
+            for n in seg.notes_mut() {
+                if n.id == Id::NEW {
+                    n.id = self.fresh_id();
+                }
+            }
+            seg.sort();
+        }
+    }
+
+    /// Make sure `next_id` is above every id in use (after loading a file).
+    pub fn repair_ids(&mut self) {
+        let mut max = 0;
+        for t in &self.tracks {
+            max = max.max(t.id.0);
+            for s in &t.segments {
+                max = max.max(s.id.0);
+                max = s.notes.iter().fold(max, |m, n| m.max(n.id.0));
+            }
+        }
+        self.next_id = self.next_id.max(max + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spelling_matches_pitch() {
+        for p in 0..=127u8 {
+            let s = Spelling::default_for(p);
+            assert_eq!(s.pitch_class(), p % 12);
+        }
+        assert_eq!(Spelling::default_for(60).octave(60), 4);
+        // B♯3 sounds as middle C; C♭4 sounds as B3.
+        assert_eq!(Spelling { step: 6, alter: 1 }.octave(60), 3);
+        assert_eq!(Spelling { step: 0, alter: -1 }.octave(59), 4);
+        assert_eq!(Spelling::default_for(61).name(), "C♯");
+    }
+}

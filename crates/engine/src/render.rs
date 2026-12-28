@@ -1,14 +1,19 @@
 //! Offline rendering through the same engine as live playback.
 
+use crate::clips::AudioPool;
 use crate::engine::{Engine, Graph, Msg};
 use crate::playback::Playback;
 use cc_score::Composition;
 
 /// Render a composition to interleaved stereo. After the last note the tail is kept
-/// until it has decayed below -90 dBFS, for at most `max_tail_secs`.
-pub fn render(comp: &Composition, graph: Graph, sample_rate: u32, max_tail_secs: f64) -> Vec<f32> {
-    let playback = Playback::compile(comp, sample_rate);
-    let length = playback.length as usize;
+/// until it has decayed below -90 dBFS, for at most `max_tail_secs`. Recorded sound
+/// comes from `pool`; segments whose file it lacks are silent. What the graph's
+/// processors hold the sound back by is cut from the start, so the piece begins
+/// where it should.
+pub fn render(comp: &Composition, graph: Graph, pool: &mut AudioPool, sample_rate: u32, max_tail_secs: f64) -> Vec<f32> {
+    let (playback, _) = Playback::compile_with_audio(comp, sample_rate, pool);
+    let latency = graph.latency as usize;
+    let length = playback.length as usize + latency;
     let mut engine = Engine::new(sample_rate);
     engine.handle(Msg::SetGraph(Box::new(graph)));
     engine.handle(Msg::SetMaster(comp.master()));
@@ -18,6 +23,8 @@ pub fn render(comp: &Composition, graph: Graph, sample_rate: u32, max_tail_secs:
 
     let mut out = vec![0.0f32; length * 2];
     engine.process(&mut out, 2);
+
+    out.drain(..latency * 2);
 
     // Release everything, then follow the decay.
     engine.handle(Msg::Pause);

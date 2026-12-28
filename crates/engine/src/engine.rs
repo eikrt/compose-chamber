@@ -20,9 +20,41 @@ pub struct Slot {
     pub bypass: bool,
 }
 
+/// Holds a track back by a fixed number of frames, to line it up with tracks whose
+/// processors are late.
+#[derive(Default)]
+struct Delay {
+    left: Vec<f32>,
+    right: Vec<f32>,
+    at: usize,
+}
+
+impl Delay {
+    fn new(frames: usize) -> Delay {
+        Delay { left: vec![0.0; frames], right: vec![0.0; frames], at: 0 }
+    }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.left.is_empty() {
+            return;
+        }
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            std::mem::swap(l, &mut self.left[self.at]);
+            std::mem::swap(r, &mut self.right[self.at]);
+            self.at = (self.at + 1) % self.left.len();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+    }
+}
+
 pub struct TrackNode {
     pub instrument: Option<Box<dyn Processor>>,
     pub effects: Vec<Slot>,
+    delay: Delay,
     gain_l: f32,
     gain_r: f32,
     mute: bool,
@@ -41,11 +73,19 @@ impl TrackNode {
         TrackNode {
             instrument,
             effects: Vec::new(),
+            delay: Delay::default(),
             gain_l,
             gain_r,
             mute,
             events: Vec::with_capacity(EVENT_CAP),
         }
+    }
+
+    /// Frames by which the track's sound comes out late: what its instrument and
+    /// the effects that are switched on report.
+    fn latency(&self) -> u32 {
+        let effects = self.effects.iter().filter(|s| !s.bypass).map(|s| s.processor.latency());
+        self.instrument.iter().map(|p| p.latency()).chain(effects).fold(0, u32::saturating_add)
     }
 }
 
@@ -54,12 +94,24 @@ pub struct Graph {
     pub tracks: Vec<TrackNode>,
     /// Peak level per track since last read, as `f32` bits.
     pub meters: Arc<[AtomicU32]>,
+    /// Frames by which the whole mix is late: the latency of the latest track, which
+    /// the others are held back to meet.
+    pub latency: u32,
 }
 
+/// The longest a track is held back for another (at 48 kHz, ten seconds).
+const MAX_LATENCY: u32 = 480_000;
+
 impl Graph {
-    pub fn new(tracks: Vec<TrackNode>) -> Graph {
+    /// The tracks' effect chains must be in place: this is where the tracks are
+    /// lined up with the latest of them.
+    pub fn new(mut tracks: Vec<TrackNode>) -> Graph {
         let meters = tracks.iter().map(|_| AtomicU32::new(0)).collect();
-        Graph { tracks, meters }
+        let latency = tracks.iter().map(TrackNode::latency).max().unwrap_or(0).min(MAX_LATENCY);
+        for t in &mut tracks {
+            t.delay = Delay::new((latency - t.latency().min(latency)) as usize);
+        }
+        Graph { tracks, meters, latency }
     }
 
     pub fn empty() -> Graph {
@@ -230,6 +282,7 @@ impl Engine {
             for slot in &mut t.effects {
                 slot.processor.reset();
             }
+            t.delay.clear();
             t.events.clear();
         }
         self.sounding.clear();
@@ -425,18 +478,38 @@ impl Engine {
         let (tl, tr) = (&mut self.tl[..n], &mut self.tr[..n]);
         l.fill(0.0);
         r.fill(0.0);
-        for (t, meter) in self.graph.tracks.iter_mut().zip(self.graph.meters.iter()) {
-            let Some(inst) = &mut t.instrument else {
+        let (from, to) = (self.position, self.position + n as u64);
+        let transport = self.playback.transport(self.position, self.playing, self.sample_rate);
+        for (ti, (t, meter)) in self.graph.tracks.iter_mut().zip(self.graph.meters.iter()).enumerate() {
+            let has_clips = self.playing && self.playback.clips.iter().any(|c| c.track as usize == ti);
+            if t.instrument.is_none() && !has_clips {
                 t.events.clear();
                 continue;
-            };
+            }
             tl.fill(0.0);
             tr.fill(0.0);
-            inst.process(&t.events, tl, tr);
+            if let Some(inst) = &mut t.instrument {
+                inst.set_transport(&transport);
+                inst.process(&t.events, tl, tr);
+            }
             t.events.clear();
+            if has_clips {
+                for c in self.playback.clips.iter().filter(|c| c.track as usize == ti && c.start < to && c.end > from) {
+                    let (a, b) = (from.max(c.start), to.min(c.end));
+                    let src = (c.offset + (a - c.start)) as usize;
+                    let dst = (a - from) as usize;
+                    let len = ((b - a) as usize).min(c.audio.frames().saturating_sub(src));
+                    for j in 0..len {
+                        tl[dst + j] += c.audio.left[src + j];
+                        tr[dst + j] += c.audio.right[src + j];
+                    }
+                }
+            }
             for slot in t.effects.iter_mut().filter(|s| !s.bypass) {
+                slot.processor.set_transport(&transport);
                 slot.processor.process(&[], tl, tr);
             }
+            t.delay.process(tl, tr);
             if t.mute {
                 continue;
             }

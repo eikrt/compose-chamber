@@ -4,17 +4,20 @@ mod mixer;
 
 use crate::arrange::{self, Arrange};
 use crate::audio::Audio;
+use crate::clips::{self, Waves};
 use crate::config::Config;
 use crate::doc::Doc;
 use crate::drums::{self, DrumGrid};
 use crate::midi_in::{MidiIn, Recorder, StepInput};
 use crate::pianoroll::{PianoRoll, RollEvent, SNAPS, Tool};
+use crate::plugins::{self, Scan};
 use crate::staff::StaffView;
 use anyhow::Result;
-use cc_engine::{FontCache, build_graph, render};
+use cc_engine::live::Take;
+use cc_engine::{AudioPool, FontCache, build_graph, frame_to_tick, render};
 use cc_io::wav::WavFormat;
 use cc_io::{midi, project};
-use cc_score::{Command, Composition, Id, Instrument, PPQ, Segment, Tick, TimeSig, Track};
+use cc_score::{AudioClip, Command, Composition, Id, Instrument, PPQ, Segment, Swing, Tick, TimeSig, Track};
 use eframe::egui::{self};
 use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText, Ui, ViewportCommand};
 use std::path::{Path, PathBuf};
@@ -49,8 +52,11 @@ pub struct App {
     /// The form field of the track view, while it is being typed in.
     form_text: String,
     show_mixer: bool,
-    /// The effect whose settings the mixer shows: (track, effect).
+    /// The effect whose settings the mixer shows: (track, effect). A plugin
+    /// instrument is shown the same way, with the track's id for both.
     effect: Option<(Id, Id)>,
+    /// What the list of a plugin's settings is narrowed down to.
+    param_filter: String,
     view: View,
     /// Play the open segment round and round.
     looping: bool,
@@ -68,6 +74,12 @@ pub struct App {
     /// Keys sounding through the instrument: (track, pitch).
     thru: Vec<(usize, u8)>,
     audio: Audio,
+    /// A look for plugins under way.
+    scan: Option<Scan>,
+    /// Waveforms of the recorded sound, for the track view.
+    waves: Waves,
+    /// The audio track that records the input device while Rec is on.
+    audio_target: Option<Id>,
     config: Config,
     /// Project directory, once saved or opened.
     path: Option<PathBuf>,
@@ -113,6 +125,7 @@ impl App {
             form_text: String::new(),
             show_mixer: false,
             effect: None,
+            param_filter: String::new(),
             view: View::Roll,
             looping: false,
             loop_sent: None,
@@ -123,7 +136,10 @@ impl App {
             rolling: false,
             step_input: StepInput::default(),
             thru: Vec::new(),
-            audio: Audio::new(font),
+            audio: Audio::new(font, plugins::catalog()),
+            scan: Some(Scan::start(plugins::catalog(), ctx.clone())),
+            waves: Waves::default(),
+            audio_target: None,
             config,
             path: None,
             cursor: 0,
@@ -148,6 +164,17 @@ impl App {
 
     fn set_document(&mut self, comp: Composition, path: Option<PathBuf>) {
         self.audio.pause();
+        self.audio_target = None;
+        self.audio.close_input();
+        self.audio.pool = AudioPool::new();
+        self.waves.clear();
+        let mut states = Default::default();
+        if let Some(dir) = path.as_deref().filter(|d| d.is_dir()) {
+            // Files that cannot be read show as warnings once the engine asks for them.
+            clips::load_all(&comp, dir, &mut self.audio.pool);
+            states = project::load_plugin_states(dir);
+        }
+        self.audio.set_plugin_states(states);
         let segment = first_segment(&comp);
         let revision = self.doc.revision + 1;
         self.doc = Doc::new(comp);
@@ -175,7 +202,10 @@ impl App {
 
     fn save(&mut self) -> bool {
         let Some(path) = self.path.clone() else { return self.save_as() };
-        let ok = self.report("Saved", project::save(&path, self.doc.comp()));
+        let saved = project::save(&path, self.doc.comp())
+            .and_then(|()| clips::save_all(self.doc.comp(), &path, &self.audio.pool))
+            .and_then(|()| project::save_plugin_states(&path, &self.audio.plugin_states(self.doc.comp())));
+        let ok = self.report("Saved", saved);
         if ok {
             self.doc.dirty = false;
         }
@@ -244,11 +274,143 @@ impl App {
         if let Some(file) = dialog.save_file() {
             let comp = self.doc.comp().clone();
             let mut fonts = FontCache::new(self.audio.default_font().map(Path::to_path_buf));
-            let (graph, _) = build_graph(&comp, 48000, &mut fonts);
-            let samples = render::render(&comp, graph, 48000, 10.0);
+            // Plugins render in instances of their own, set as the playing ones are.
+            let mut rack = self.audio.offline_plugins(&comp);
+            let (graph, _) = build_graph(&comp, 48000, &mut fonts, &mut rack);
+            let samples = render::render(&comp, graph, &mut self.audio.pool, 48000, 10.0);
             let result = cc_io::wav::write(&file, &samples, 2, 48000, WavFormat::Pcm16);
             self.report(&format!("Exported {}", file.display()), result);
         }
+    }
+
+    /// Ask for a folder and copy the bundles of the plugins the piece uses into it.
+    fn export_plugins(&mut self) {
+        if plugins::used(self.doc.comp()).is_empty() {
+            self.status = "The piece uses no plugins".into();
+            return;
+        }
+        let dialog = rfd::FileDialog::new().set_title("Export plugins into folder");
+        let Some(dir) = dialog.pick_folder() else { return };
+        self.status = match plugins::export_pack(self.doc.comp(), self.audio.catalog(), &dir) {
+            Ok(pack) => format!("{} into {}", pack.summary(), dir.display()),
+            Err(e) => format!("Export failed: {e:#}"),
+        };
+    }
+
+    // ---- recorded sound ----
+
+    /// Put a file of the pool on a track as a segment starting at `start`, or on a
+    /// new audio track if none is given.
+    fn place_audio(&mut self, track: Option<Id>, file: String, start: Tick, what: &str) -> bool {
+        let Some(data) = self.audio.pool.get(&file) else { return false };
+        let seconds = data.seconds();
+        // Into a project that is on disk it goes at once; otherwise with the first save.
+        if let Some(dir) = self.path.as_deref().filter(|d| d.is_dir()) {
+            if let Err(e) = clips::write(dir, &file, data) {
+                self.status = format!("Could not write {file}: {e:#}");
+            }
+        }
+        let comp = self.doc.comp();
+        let tempo = comp.tempo();
+        let start = start.max(0);
+        let end = tempo.secs_to_tick(tempo.tick_to_secs(start) + seconds).ceil() as Tick;
+        let label = file.strip_suffix(".wav").unwrap_or(&file).to_string();
+        let segment = Segment::new(label, start, (end - start).max(1)).with_audio(AudioClip::new(file));
+        let (cmd, id) = match track {
+            Some(track) => (Command::AddSegment { track, segment }, comp.next_id()),
+            None => {
+                let name = format!("Audio {}", comp.tracks().len() + 1);
+                let track = Track::new(name, Instrument::Audio).with_segment(segment);
+                (Command::AddTrack { track, index: None }, Id(comp.next_id().0 + 1))
+            }
+        };
+        let done = self.doc.apply(Command::Batch { label: what.into(), commands: vec![cmd] });
+        if done {
+            self.roll.open(Some(id));
+        }
+        done
+    }
+
+    /// Ask for a WAV file and put it at the play cursor.
+    fn import_audio(&mut self, track: Option<Id>) {
+        let dialog = rfd::FileDialog::new().set_title("Import audio file").add_filter("WAV", &["wav", "WAV", "wave"]);
+        let Some(file) = dialog.pick_file() else { return };
+        match clips::import(&file, &mut self.audio.pool) {
+            Ok(name) => {
+                if self.place_audio(track, name, self.cursor, "Import audio") {
+                    self.status = format!("Imported {}", file.display());
+                }
+            }
+            Err(e) => self.status = format!("Import failed: {e:#}"),
+        }
+    }
+
+    /// Record the input device onto the armed audio track: while Rec is on, what
+    /// comes in from the moment playback starts until it stops is one take.
+    fn audio_input(&mut self) {
+        if self.audio_target.is_some_and(|id| self.doc.comp().track(id).is_none()) {
+            self.audio_target = None;
+        }
+        let Some(target) = self.audio_target else {
+            if self.audio.has_input() {
+                self.audio.close_input();
+            }
+            return;
+        };
+        if let Err(e) = self.audio.open_input() {
+            self.status = format!("No audio input: {e:#}");
+            self.audio_target = None;
+            return;
+        }
+        self.audio.poll_input();
+        if !self.audio.input_armed() {
+            if self.record {
+                self.audio.arm_input();
+            }
+            return;
+        }
+        let rolling = self.audio.is_playing() || self.audio.is_counting();
+        let started = self.audio.take_seconds().is_some();
+        if !self.record || (started && !rolling) {
+            if let Some(take) = self.audio.finish_take() {
+                self.place_take(target, take);
+            }
+        }
+    }
+
+    fn place_take(&mut self, track: Id, take: Take) {
+        let seconds = take.audio.seconds();
+        if seconds < 0.05 {
+            return;
+        }
+        let start = frame_to_tick(self.doc.comp(), take.start, self.audio.sample_rate()).round() as Tick;
+        let name = self.audio.pool.free_name("take");
+        self.audio.pool.insert(&name, take.audio);
+        if self.place_audio(Some(track), name, start, "Record audio") {
+            let lost = if take.overrun { ", with gaps: the computer could not keep up" } else { "" };
+            self.status = format!("Recorded {seconds:.1} s{lost}");
+        }
+    }
+
+    /// Put a copy of a track below it. Its plugins start with the settings of the
+    /// track's own.
+    fn duplicate_track(&mut self, track: Id) -> Option<Id> {
+        let index = self.doc.comp().tracks().iter().position(|t| t.id == track)?;
+        if !self.doc.apply(Command::DuplicateTrack { track }) {
+            return None;
+        }
+        let comp = self.doc.comp().clone();
+        let (old, new) = (&comp.tracks()[index], &comp.tracks()[index + 1]);
+        self.audio.copy_plugin_state(old.id, new.id);
+        for (from, to) in old.effects().iter().zip(new.effects()) {
+            self.audio.copy_plugin_state(from.id, to.id);
+        }
+        Some(new.id)
+    }
+
+    fn add_audio_track(&mut self) {
+        let name = format!("Audio {}", self.doc.comp().tracks().len() + 1);
+        self.doc.apply(Command::AddTrack { track: Track::new(name, Instrument::Audio), index: None });
     }
 
     fn choose_soundfont(&mut self) {
@@ -370,7 +532,9 @@ impl App {
         let counting = self.audio.is_counting();
         let playing = self.audio.is_playing();
         let recording = playing && self.record;
-        let (segment, snap) = (self.roll.segment, self.roll.snap);
+        // Notes do not go into a segment of recorded sound.
+        let segment = self.roll.segment.filter(|id| self.doc.comp().segment(*id).is_some_and(|s| s.audio.is_none()));
+        let snap = self.roll.snap;
         if !recording && !self.recorder.is_idle() {
             self.recorder.finish(&mut self.doc, segment, snap, self.cursor);
         }
@@ -409,7 +573,7 @@ impl App {
                 } else {
                     self.recorder.note_off(&mut self.doc, segment, snap, tick, d1);
                 }
-            } else if self.step && !playing && !counting {
+            } else if self.step && !playing && !counting && segment.is_some() {
                 if on {
                     let len = self.step_len();
                     self.step_input.note_on(&mut self.doc, &mut self.roll, self.cursor, len, d1, d2);
@@ -474,6 +638,9 @@ impl App {
                 if ui.button("Import MIDI…").clicked() {
                     self.request(Pending::Import);
                 }
+                if ui.button("Import audio…").on_hover_text("Put a WAV file on a new audio track at the play cursor").clicked() {
+                    self.import_audio(None);
+                }
                 ui.separator();
                 if ui.button("Save").clicked() {
                     self.save();
@@ -487,6 +654,9 @@ impl App {
                 }
                 if ui.button("Export WAV…").clicked() {
                     self.export_wav();
+                }
+                if ui.button("Export Plugins…").on_hover_text("Copy the VST3 plugins the piece uses into a folder,\nto drop into ~/.vst3 on another machine").clicked() {
+                    self.export_plugins();
                 }
                 ui.separator();
                 if ui.button("Quit").clicked() {
@@ -530,6 +700,16 @@ impl App {
                 }
                 let font = self.audio.default_font().map_or("none".to_string(), |p| p.display().to_string());
                 ui.label(RichText::new(font).weak());
+                ui.separator();
+                if ui.add_enabled(self.scan.is_none(), egui::Button::new("Look for plugins")).clicked() {
+                    self.scan = Some(Scan::start(self.audio.catalog().clone(), ui.ctx().clone()));
+                }
+                let catalog = self.audio.catalog();
+                let found = if self.scan.is_some() { "looking…".to_string() } else { format!("{} plugins", catalog.plugins().len()) };
+                ui.label(RichText::new(found).weak());
+                for (path, error) in catalog.problems() {
+                    ui.label(RichText::new(format!("⚠ {}: {error}", path.display())).weak());
+                }
             });
             ui.menu_button("MIDI", |ui| {
                 ui.label(RichText::new("Input").weak());
@@ -565,7 +745,10 @@ impl App {
                 self.toggle_play();
             }
             let rec = RichText::new("Rec").color(if self.record { Color32::from_rgb(255, 90, 70) } else { ui.visuals().text_color() });
-            ui.toggle_value(&mut self.record, rec).on_hover_text("Record the MIDI keyboard into the open segment while playing");
+            ui.toggle_value(&mut self.record, rec).on_hover_text("While playing, record the MIDI keyboard into the open segment, and the audio input onto the audio track whose Input is on");
+            if let Some(seconds) = self.audio.take_seconds() {
+                ui.colored_label(Color32::from_rgb(255, 90, 70), format!("● {seconds:.1} s"));
+            }
             if ui.toggle_value(&mut self.config.metronome, "Click").on_hover_text("Metronome (C)").clicked() {
                 self.set_metronome(self.config.metronome);
             }
@@ -712,21 +895,18 @@ impl App {
             };
             ui.label("Label");
             let mut name = seg.name.clone();
-            let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(90.0)).on_hover_text("What this segment is: A, Intro, Chorus…");
+            let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(90.0)).on_hover_text("What this segment is: A, Intro, Chorus… or several, as in A B");
             self.gesture_edit(&r, Command::SetSegment { segment: seg.id, name: Some(name), len: None, repeats: None });
             if r.lost_focus() {
                 // A finished label says where the segment goes in the form.
                 crate::form::apply_placed(&mut self.doc, None);
             }
-            ui.menu_button("Pick", |ui| {
-                for name in arrange::label_choices(&comp) {
-                    if ui.button(&name).clicked() {
-                        arrange::set_label(&mut self.doc, seg.id, &name);
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Label the segment with a section of the form");
+            let stay = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            egui::containers::menu::MenuButton::new("Pick")
+                .config(stay)
+                .ui(ui, |ui| arrange::label_menu(ui, &mut self.doc, seg.id))
+                .0
+                .on_hover_text("Label the segment with sections of the form: one, or several for music they share");
             let inside = self.cursor > seg.start && self.cursor < seg.start + seg.len;
             if ui.add_enabled(inside, egui::Button::new("Split")).on_hover_text("Cut the segment at the play cursor").clicked() {
                 arrange::split(&mut self.doc, seg.id, self.cursor);
@@ -759,6 +939,7 @@ impl App {
     fn editor_for(&self, segment: Id) -> View {
         let comp = self.doc.comp();
         match comp.locate_segment(segment) {
+            Some((track, index)) if comp.tracks()[track].segments()[index].audio.is_some() => View::Tracks,
             Some((track, _)) if drums::is_kit(&comp.tracks()[track].instrument) => View::Drums,
             _ => View::Roll,
         }
@@ -784,7 +965,7 @@ impl App {
         let kit = drums::is_kit(&comp.tracks()[track].instrument);
         egui::ComboBox::from_id_salt("drum-row").width(70.0).selected_text("+ Row").show_ui(ui, |ui| {
             for pitch in (if kit { 27..=87u8 } else { 0..=127 }).rev() {
-                if ui.selectable_label(false, format!("{pitch}  {}", drums::row_name(pitch, kit))).clicked() {
+                if ui.selectable_label(false, format!("{pitch}  {}", drums::track_row_name(&comp.tracks()[track], pitch, kit))).clicked() {
                     self.drums.add_row(pitch);
                 }
             }
@@ -793,8 +974,29 @@ impl App {
             ui.label(RichText::new("Not a drum kit: pick a bank 128 preset on the track").weak());
         }
         ui.separator();
+        let lane = &comp.tracks()[track];
+        let mut swing = lane.swing;
+        ui.label("Swing");
+        let mut percent = (swing.amount * 100.0).round();
+        let slider = egui::Slider::new(&mut percent, Swing::STRAIGHT * 100.0..=Swing::MAX * 100.0).fixed_decimals(0).suffix("%");
+        let r = ui.add(slider).on_hover_text("How late the off-beats of the whole track are played: 50% is straight, 67% a triplet feel");
+        swing.amount = percent / 100.0;
+        self.gesture_edit(&r, Command::SetSwing { track: lane.id, swing });
+        let name = |grid: Tick| if grid == PPQ / 2 { "8ths" } else { "16ths" };
+        egui::ComboBox::from_id_salt("drum-swing-grid").width(60.0).selected_text(name(swing.grid)).show_ui(ui, |ui| {
+            for grid in [PPQ / 2, PPQ / 4] {
+                if ui.selectable_label(swing.grid == grid, name(grid)).clicked() && swing.grid != grid {
+                    self.doc.apply(Command::SetSwing { track: lane.id, swing: Swing { grid, ..swing } });
+                }
+            }
+        });
+        ui.separator();
         ui.label("Zoom");
         ui.add(egui::Slider::new(&mut self.drums.cell_w, 14.0..=60.0).show_value(false));
+        ui.separator();
+        ui.label(RichText::new("Shift+drag selects").weak()).on_hover_text(
+            "Hold Shift and drag over the grid to select a block of cells; over the ruler, those steps of every row.\nCtrl+C copies, Ctrl+X cuts, Delete clears, Ctrl+V pastes at the selection: straight after it when it is what you just copied, so pasting again repeats the pattern.\nShift+click a cell to say where a paste goes. Ctrl+A selects everything, Escape nothing.",
+        );
     }
 
     /// Apply the edit of a draggable or text widget, grouping a drag or a typing
@@ -852,12 +1054,20 @@ impl App {
                             }
                             self.doc.apply(cmd);
                         }
+                        if ui.small_button("Copy").on_hover_text("Duplicate track: a copy below, with the same sound, effects and music").clicked() {
+                            self.duplicate_track(track.id);
+                        }
                         if ui.small_button("🗑").on_hover_text("Remove track").clicked() {
                             self.doc.apply(Command::RemoveTrack { track: track.id });
                         }
                     });
 
-                    self.instrument_picker(ui, track);
+                    let recorded = track.instrument == Instrument::Audio;
+                    if recorded {
+                        self.audio_controls(ui, track);
+                    } else {
+                        self.instrument_picker(ui, track);
+                    }
 
                     ui.horizontal(|ui| {
                         let mut gain = track.gain;
@@ -879,7 +1089,8 @@ impl App {
                         ui.horizontal(|ui| {
                             let bar = comp.meter().bar_at(seg.start).0 + 1;
                             let last = comp.meter().bar_at((seg.end() - 1).max(seg.start)).0 + 1;
-                            let label = format!("{}  ·  bars {bar}–{last}  ·  {} notes", seg.name, seg.notes().len());
+                            let holds = if seg.audio.is_some() { "audio".to_string() } else { format!("{} notes", seg.notes().len()) };
+                            let label = format!("{}  ·  bars {bar}–{last}  ·  {holds}", seg.name);
                             if ui.selectable_label(self.roll.segment == Some(seg.id), label).clicked() {
                                 self.roll.open(Some(seg.id));
                             }
@@ -888,7 +1099,7 @@ impl App {
                             }
                         });
                     }
-                    if ui.small_button("+ Segment").clicked() {
+                    if !recorded && ui.small_button("+ Segment").clicked() {
                         let end = track.segments().iter().map(|s| s.end()).max().unwrap_or(0);
                         let start = comp.meter().next_bar_start(end);
                         let len = comp.meter().bar_start(comp.meter().bar_at(start).0 + 4) - start;
@@ -904,6 +1115,9 @@ impl App {
             if ui.button("+ Drum track").on_hover_text("A percussion track with a pattern to program").clicked() {
                 self.add_drum_track();
             }
+            if ui.button("+ Audio track").on_hover_text("A track of recorded or imported sound").clicked() {
+                self.add_audio_track();
+            }
             if ui.button("+ Track").clicked() {
                 let name = format!("Track {}", comp.tracks().len() + 1);
                 let len = comp.meter().bar_start(8);
@@ -917,10 +1131,42 @@ impl App {
         });
     }
 
+    /// What an audio track has in place of an instrument: its input switch and import.
+    fn audio_controls(&mut self, ui: &mut Ui, track: &Track) {
+        ui.horizontal(|ui| {
+            let armed = self.audio_target == Some(track.id);
+            let red = Color32::from_rgb(255, 90, 70);
+            let text = RichText::new("● Input").color(if armed { red } else { ui.visuals().text_color() });
+            let hint = match self.audio.input_name().filter(|_| armed) {
+                Some(device) => format!("Recording from {device} onto this track while Rec is on and the piece plays"),
+                None => "Record the audio input onto this track: switch this on, then Rec, then play".to_string(),
+            };
+            if ui.selectable_label(armed, text).on_hover_text(hint).clicked() {
+                self.audio_target = (!armed).then_some(track.id);
+            }
+            if ui.button("Import…").on_hover_text("Put a WAV file on this track at the play cursor").clicked() {
+                self.import_audio(Some(track.id));
+            }
+            if armed {
+                // What is coming in.
+                let level = self.audio.input_level();
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(50.0, 8.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 2.0, Color32::from_gray(40));
+                let mut bar = rect;
+                bar.set_width(rect.width() * level.min(1.0).sqrt());
+                ui.painter().rect_filled(bar, 2.0, if level >= 1.0 { red } else { Color32::from_rgb(90, 200, 120) });
+            }
+        });
+    }
+
     fn instrument_picker(&mut self, ui: &mut Ui, track: &Track) {
         let (path, current) = match &track.instrument {
             Instrument::SoundFont { path, bank, program } => (path.clone(), Some((*bank, *program))),
-            Instrument::None => (None, None),
+            Instrument::None | Instrument::Audio | Instrument::Plugin(_) => (None, None),
+        };
+        let plugin = match &track.instrument {
+            Instrument::Plugin(plugin) => Some(plugin.clone()),
+            _ => None,
         };
         let presets = self.audio.presets(path.as_deref());
         let name_of = |bank: u8, program: u8| {
@@ -929,13 +1175,23 @@ impl App {
                 .find(|p| (p.0, p.1) == (bank, program))
                 .map_or(format!("{bank}:{program}"), |p| format!("{}:{} {}", p.0, p.1, p.2))
         };
-        let text = current.map_or("No instrument".to_string(), |(b, p)| name_of(b, p));
+        let text = match &plugin {
+            Some(plugin) => plugin.name.clone(),
+            None => current.map_or("No instrument".to_string(), |(b, p)| name_of(b, p)),
+        };
         let mut chosen = current;
+        // Taking a plugin off the track, and putting one on.
+        let mut clear = false;
+        let mut new_plugin = None;
         // `Some(font)` once the user asks for another SoundFont; `Some(None)` is the default one.
         let mut new_font: Option<Option<PathBuf>> = None;
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("instrument").width(160.0).selected_text(text).show_ui(ui, |ui| {
-                ui.selectable_value(&mut chosen, None, "No instrument");
+                if plugin.is_some() {
+                    clear = ui.selectable_label(false, "No instrument").clicked();
+                } else {
+                    ui.selectable_value(&mut chosen, None, "No instrument");
+                }
                 if presets.is_empty() {
                     ui.selectable_value(&mut chosen, Some((0, 0)), "0:0 (no SoundFont loaded)");
                     ui.selectable_value(&mut chosen, Some((128, 0)), "128:0 drums");
@@ -969,9 +1225,19 @@ impl App {
             })
             .response
             .on_hover_text(format!("SoundFont: {font_name}"));
+            let label = if plugin.is_some() { RichText::new("VST").strong() } else { RichText::new("VST") };
+            ui.menu_button(label, |ui| {
+                new_plugin = plugins::menu(ui, self.audio.catalog(), true, plugin.as_ref());
+            })
+            .response
+            .on_hover_text("Play the track with a plugin instrument");
         });
 
-        let instrument = if let Some(font) = new_font {
+        let instrument = if let Some(plugin) = new_plugin {
+            Instrument::Plugin(plugin)
+        } else if clear {
+            Instrument::None
+        } else if let Some(font) = new_font {
             if let Some(file) = &font {
                 if let Err(e) = self.audio.check_font(file) {
                     self.status = format!("Could not load {}: {e:#}", file.display());
@@ -1013,6 +1279,9 @@ impl App {
             ui.label(&self.status);
             for w in &self.audio.warnings {
                 ui.colored_label(Color32::from_rgb(230, 170, 60), format!("⚠ {w}"));
+            }
+            for file in &self.audio.missing {
+                ui.colored_label(Color32::from_rgb(230, 170, 60), format!("⚠ audio file {file} is missing"));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let peak = self.audio.master_peak();
@@ -1075,20 +1344,43 @@ impl eframe::App for App {
             }
         }
         self.midi_input();
+        self.audio_input();
+        if let Some(result) = self.scan.as_ref().and_then(Scan::poll) {
+            self.scan = None;
+            match result {
+                Ok((catalog, scanned)) => {
+                    if scanned > 0 {
+                        self.status = format!("Found {} plugins", catalog.plugins().len());
+                    }
+                    self.audio.set_catalog(catalog);
+                }
+                Err(e) => self.status = format!("Looking for plugins failed: {e:#}"),
+            }
+        }
+        if self.audio.pump_editors() {
+            // The plugins' windows are drawn and answered from here.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(15));
+        }
+        if self.audio.plugins_edited() {
+            self.doc.dirty = true;
+        }
+        self.waves.sync(self.doc.comp(), &self.audio.pool);
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("tracks").default_size(250.0).show(ui, |ui| self.tracks(ui));
         if self.show_mixer {
-            egui::Panel::bottom("mixer").exact_size(MIXER_H).show(ui, |ui| self.mixer(ui));
+            // Never taller than the room there is: a panel that does not fit is misplaced.
+            let height = MIXER_H.min(ui.available_rect_before_wrap().height());
+            egui::Panel::bottom("mixer").exact_size(height).show(ui, |ui| self.mixer(ui));
         }
         let mut events = Vec::new();
         egui::CentralPanel::no_frame().show(ui, |ui| {
             match self.view {
                 View::Roll => self.roll.ui(ui, &mut self.doc, self.cursor as f64, playing, &mut events),
                 View::Tracks => {
-                    let opened = self.arrange.ui(ui, &mut self.doc, &mut self.roll, self.cursor as f64, playing, &mut events);
+                    let opened = self.arrange.ui(ui, &mut self.doc, &mut self.roll, &self.waves, self.cursor as f64, playing, &mut events);
                     if let Some(id) = opened {
                         self.view = self.editor_for(id);
                     }

@@ -285,9 +285,9 @@ fn soundfont_render_is_audible_and_repeatable() {
     let comp = bass_line();
     let render_once = || {
         let mut fonts = FontCache::default();
-        let (graph, warnings) = build_graph(&comp, 44100, &mut fonts);
+        let (graph, warnings) = build_graph(&comp, 44100, &mut fonts, &mut NoPlugins);
         assert!(warnings.is_empty(), "{warnings:?}");
-        render::render(&comp, graph, 44100, 10.0)
+        render::render(&comp, graph, &mut AudioPool::new(), 44100, 10.0)
     };
     let a = render_once();
     let b = render_once();
@@ -305,7 +305,7 @@ fn soundfont_render_is_audible_and_repeatable() {
 fn soundfont_synth_does_not_allocate_while_playing() {
     let comp = bass_line();
     let mut fonts = FontCache::default();
-    let (graph, _) = build_graph(&comp, 48000, &mut fonts);
+    let (graph, _) = build_graph(&comp, 48000, &mut fonts, &mut NoPlugins);
     let mut e = Engine::new(48000);
     e.handle(Msg::SetGraph(Box::new(graph)));
     e.handle(Msg::SetPlayback(Box::new(Playback::compile(&comp, 48000))));
@@ -320,14 +320,225 @@ fn soundfont_synth_does_not_allocate_while_playing() {
 }
 
 #[test]
+fn a_tuned_key_plays_another_keys_sound_faster_or_slower() {
+    let font = Instrument::SoundFont { path: Some(test_font()), bank: 0, program: 0 };
+    let render_at = |key: u8, tuned: Option<(u8, i8)>, rate: u32| {
+        let mut comp = one_track(vec![Note::new(0, 3840, key, 100)], 3840, font.clone());
+        if let Some(tuned) = tuned {
+            let track = comp.tracks()[0].id;
+            comp = Command::SetTuned { track, key, tuned: Some(tuned) }.apply(&comp).unwrap();
+        }
+        let (graph, warnings) = build_graph(&comp, rate, &mut FontCache::default(), &mut NoPlugins);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut e = Engine::new(rate);
+        e.handle(Msg::SetGraph(Box::new(graph)));
+        e.handle(Msg::SetPlayback(Box::new(Playback::compile(&comp, rate))));
+        e.handle(Msg::Play);
+        let mut buf = vec![0.0f32; 2 * 20000];
+        assert_no_alloc(|| e.process(&mut buf, 2));
+        buf
+    };
+    // An octave up is the sound as it is at half the sample rate, played at the full one.
+    let up = render_at(100, Some((40, 12)), 44100);
+    assert!(up == render_at(40, None, 22050), "not the sound an octave up");
+    assert!(up != render_at(40, None, 44100));
+    // Further than rates reach, and downwards: still a sound.
+    for tune in [30, -24] {
+        let far = render_at(100, Some((40, tune)), 44100);
+        let rms = (far.iter().map(|s| s * s).sum::<f32>() / far.len() as f32).sqrt();
+        assert!(rms > 0.005, "tuned {tune}: rms {rms}");
+    }
+}
+
+#[test]
 fn missing_soundfont_is_a_warning_not_a_failure() {
     let comp = one_track(
         vec![Note::new(0, 480, 60, 100)],
         960,
         Instrument::SoundFont { path: Some("/nonexistent/font.sf2".into()), bank: 0, program: 0 },
     );
-    let (graph, warnings) = build_graph(&comp, 48000, &mut FontCache::default());
+    let (graph, warnings) = build_graph(&comp, 48000, &mut FontCache::default(), &mut NoPlugins);
     assert_eq!(warnings.len(), 1);
-    let out = render::render(&comp, graph, 48000, 1.0);
+    let out = render::render(&comp, graph, &mut AudioPool::new(), 48000, 1.0);
     assert!(out.iter().all(|s| *s == 0.0));
+}
+
+/// A ramp on an audio track: sample `i` of the file has the value `i / 100000`.
+fn ramp_piece(offset: f64, repeats: u32) -> (Composition, AudioPool) {
+    let mut seg = Segment::new("take", 960, 960).with_audio(AudioClip { file: "ramp.wav".into(), offset });
+    seg.repeats = repeats;
+    let comp = Command::AddTrack { track: Track::new("a", Instrument::Audio).with_segment(seg), index: None }
+        .apply(&Composition::default())
+        .unwrap();
+    let mut pool = AudioPool::new();
+    let ramp: Vec<f32> = (0..30000).map(|i| i as f32 / 100000.0).collect();
+    pool.insert("ramp.wav", AudioData::from_interleaved(&ramp, 1, 48000));
+    (comp, pool)
+}
+
+#[test]
+fn recorded_sound_plays_in_place_and_is_cut_by_its_segment() {
+    // 120 bpm at 48 kHz: the segment covers frames 24000..48000, twice.
+    let (comp, mut pool) = ramp_piece(0.125, 1);
+    let (playback, missing) = Playback::compile_with_audio(&comp, 48000, &mut pool);
+    assert!(missing.is_empty());
+    assert_eq!(playback.clips.len(), 2);
+    let mut e = Engine::new(48000);
+    e.handle(Msg::SetGraph(Box::new(Graph::new(vec![TrackNode::new(None, 1.0, 0.0, false)]))));
+    e.handle(Msg::SetPlayback(Box::new(playback)));
+    e.handle(Msg::Play);
+    let mut out = vec![0.0f32; 72000 * 2];
+    assert_no_alloc(|| e.process(&mut out, 2));
+    let left = |frame: usize| out[frame * 2];
+    // Centre pan is unity only to within rounding.
+    let near = |got: f32, want: f32| assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert_eq!(left(23999), 0.0);
+    // The offset skips the first 6000 frames of the file.
+    near(left(24000), 0.06);
+    near(left(24001), 6001.0 / 100000.0);
+    assert_eq!(out[24001 * 2 + 1], left(24001));
+    // The file runs out 24000 frames in; the second pass starts it again.
+    near(left(47999), 29999.0 / 100000.0);
+    near(left(48000), 0.06);
+    near(left(71999), 29999.0 / 100000.0);
+
+    // Seeking into the segment picks the sound up there.
+    e.handle(Msg::Seek(30000));
+    e.handle(Msg::Play);
+    let mut out = vec![0.0f32; 16];
+    e.process(&mut out, 2);
+    assert!((out[0] - 0.12).abs() < 1e-6);
+}
+
+#[test]
+fn recorded_sound_is_resampled_split_and_reported_missing() {
+    let (comp, mut pool) = ramp_piece(0.0, 0);
+    // At 24 kHz the same half second is 12000 frames.
+    let (playback, _) = Playback::compile_with_audio(&comp, 24000, &mut pool);
+    let clip = &playback.clips[0];
+    assert_eq!((clip.start, clip.end, clip.audio.frames()), (12000, 24000, 15000));
+    assert!((clip.audio.left[5000] - 0.1).abs() < 1e-4);
+
+    // Splitting leaves the sound where it was: the tail starts a quarter second in.
+    let id = comp.tracks()[0].segments()[0].id;
+    let split = Command::SplitSegment { segment: id, at: 1440 }.apply(&comp).unwrap();
+    let offsets: Vec<f64> = split.tracks()[0].segments().iter().map(|s| s.audio.as_ref().unwrap().offset).collect();
+    assert_eq!(offsets, [0.0, 0.25]);
+    let whole = render::render(&comp, Graph::new(vec![TrackNode::new(None, 1.0, 0.0, false)]), &mut pool, 48000, 0.0);
+    let halves = render::render(&split, Graph::new(vec![TrackNode::new(None, 1.0, 0.0, false)]), &mut pool, 48000, 0.0);
+    assert_eq!(whole, halves);
+    assert!(Command::JoinSegments { first: id, second: split.tracks()[0].segments()[1].id }.apply(&split).is_err());
+
+    let (playback, missing) = Playback::compile_with_audio(&comp, 48000, &mut AudioPool::new());
+    assert_eq!((playback.clips.len(), missing), (0, vec!["ramp.wav".to_string()]));
+}
+
+/// Passes its input on with a click added on every note-on, all `late` frames
+/// after it arrives, and says so.
+/// Writes down where it was told the music is.
+struct Late {
+    late: u32,
+    line: Vec<f32>,
+    at: usize,
+    seen: Arc<Mutex<Vec<Transport>>>,
+}
+
+impl Late {
+    fn boxed(late: u32, seen: &Arc<Mutex<Vec<Transport>>>) -> Box<Late> {
+        Box::new(Late { late, line: vec![0.0; late as usize + 1], at: 0, seen: seen.clone() })
+    }
+}
+
+impl Processor for Late {
+    fn process(&mut self, events: &[TimedEvent], left: &mut [f32], right: &mut [f32]) {
+        for j in 0..left.len() {
+            let click = events.iter().any(|e| e.frame as usize == j && e.msg[0] == 0x90);
+            let len = self.line.len();
+            self.line[(self.at + self.late as usize) % len] = left[j] + if click { 1.0 } else { 0.0 };
+            left[j] = self.line[self.at];
+            right[j] = left[j];
+            self.at = (self.at + 1) % len;
+        }
+    }
+
+    fn set_transport(&mut self, transport: &Transport) {
+        self.seen.lock().unwrap().push(*transport);
+    }
+
+    fn reset(&mut self) {}
+
+    fn latency(&self) -> u32 {
+        self.late
+    }
+}
+
+#[test]
+fn tracks_are_lined_up_with_the_latest_of_them() {
+    // Two tracks with the same note at frame 1000; one instrument is 300 frames late
+    // and the other has an effect that is 50 late. Both clicks must land together.
+    let seen = Arc::new(Mutex::new(Vec::with_capacity(10_000)));
+    let mut b = TrackNode::new(Some(Late::boxed(0, &seen)), 1.0, 0.0, false);
+    b.effects.push(Slot { processor: Late::boxed(50, &seen), bypass: false });
+    // An effect that is switched off does not count.
+    b.effects.push(Slot { processor: Late::boxed(7000, &seen), bypass: true });
+    let graph = Graph::new(vec![TrackNode::new(Some(Late::boxed(300, &seen)), 1.0, 0.0, false), b]);
+    assert_eq!(graph.latency, 300);
+
+    let events = (0..2).map(|track| PlayEvent { frame: 1000, track, msg: [0x90, 60, 100] }).collect();
+    let mut e = Engine::new(48000);
+    e.handle(Msg::SetGraph(Box::new(graph)));
+    e.handle(Msg::SetPlayback(Box::new(Playback { events, length: 4000, ..Playback::default() })));
+    e.handle(Msg::SetStopAtEnd(false));
+    e.handle(Msg::Play);
+    let mut buf = vec![0.0f32; 4000 * 2];
+    assert_no_alloc(|| e.process(&mut buf, 2));
+    let loud: Vec<(usize, f32)> = buf.chunks(2).map(|f| f[0]).enumerate().filter(|(_, s)| *s != 0.0).collect();
+    assert_eq!(loud.len(), 1, "{loud:?}");
+    assert!(loud[0].0 == 1300 && (loud[0].1 - 2.0).abs() < 1e-5, "{loud:?}");
+}
+
+#[test]
+fn rendering_cuts_the_latency_from_the_start() {
+    let comp = quarters();
+    let seen = Arc::new(Mutex::new(Vec::with_capacity(100_000)));
+    let graph = Graph::new(vec![TrackNode::new(Some(Late::boxed(777, &seen)), 1.0, 0.0, false)]);
+    let out = render::render(&comp, graph, &mut AudioPool::new(), 48000, 0.0);
+    let first = out.chunks(2).position(|f| f[0] != 0.0);
+    assert_eq!(first, Some(0), "the first note sounds at the start, not 777 frames in");
+    assert_eq!(out.chunks(2).skip(1).position(|f| f[0] != 0.0), Some(24000 - 1));
+}
+
+#[test]
+fn processors_are_told_where_the_music_is() {
+    // 120 bpm for two bars of 4/4, then 60 bpm in 3/4.
+    let mut comp = quarters();
+    for cmd in [Command::SetTempo { tick: 2 * 3840, bpm: 60.0 }, Command::SetTimeSig { bar: 2, sig: TimeSig { num: 3, den: 4 } }] {
+        comp = cmd.apply(&comp).unwrap();
+    }
+    let playback = Playback::compile(&comp, 48000);
+    let at = |frame| playback.transport(frame, true, 48000);
+    assert_eq!(at(0), Transport { playing: true, frame: 0, beats: 0.0, bar_beats: 0.0, tempo: 120.0, time_sig: (4, 4) });
+    // A beat and a half into the second bar.
+    let t = at(24000 * 5 + 12000);
+    assert!((t.beats - 5.5).abs() < 1e-9 && t.bar_beats == 4.0, "{t:?}");
+    // Two bars are 192000 frames; a second later, at half the speed, one beat on.
+    let t = at(192_000 + 48000);
+    assert_eq!((t.tempo, t.time_sig), (60.0, (3, 4)));
+    assert!((t.beats - 9.0).abs() < 1e-9 && t.bar_beats == 8.0, "{t:?}");
+    let t = at(192_000 + 48000 * 4);
+    assert!((t.beats - 12.0).abs() < 1e-9 && t.bar_beats == 11.0, "{t:?}");
+
+    // And the engine passes it on, block by block.
+    let seen = Arc::new(Mutex::new(Vec::with_capacity(1000)));
+    let mut e = Engine::new(48000);
+    e.handle(Msg::SetGraph(Box::new(Graph::new(vec![TrackNode::new(Some(Late::boxed(0, &seen)), 1.0, 0.0, false)]))));
+    e.handle(Msg::SetPlayback(Box::new(playback)));
+    let mut buf = vec![0.0f32; MAX_BLOCK * 2];
+    assert_no_alloc(|| e.process(&mut buf, 2));
+    e.handle(Msg::Play);
+    assert_no_alloc(|| e.process(&mut buf, 2));
+    assert_no_alloc(|| e.process(&mut buf, 2));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().map(|t| (t.playing, t.frame)).collect::<Vec<_>>(), [(false, 0), (true, 0), (true, MAX_BLOCK as u64)]);
+    assert!((seen[2].beats - MAX_BLOCK as f64 / 24000.0).abs() < 1e-9);
 }

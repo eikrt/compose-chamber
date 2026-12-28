@@ -1,9 +1,9 @@
 //! Edit commands. Each is a pure function from one snapshot to the next.
 
 use crate::effect::Effect;
-use crate::model::{Composition, Id, Instrument, Note, Section, Segment, Track};
+use crate::model::{Composition, Id, Instrument, Note, Section, Segment, Track, Tuned};
 use crate::quantize::Quantize;
-use crate::time::{Tick, TimeSig};
+use crate::time::{Swing, Tick, TimeSig};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -38,6 +38,10 @@ impl std::error::Error for EditError {}
 pub enum Command {
     AddTrack { track: Track, index: Option<usize> },
     RemoveTrack { track: Id },
+    /// Put a copy of a track straight after it: the same sound, settings, effects and
+    /// music, under ids of its own. The copy's segments are linked among themselves
+    /// as the track's are, and not with the track's.
+    DuplicateTrack { track: Id },
     MoveTrack { track: Id, index: usize },
     SetTrack {
         track: Id,
@@ -55,6 +59,11 @@ pub enum Command {
     MoveEffect { track: Id, effect: Id, index: usize },
     /// Switch an effect off or on, or change one setting (index, value).
     SetEffect { track: Id, effect: Id, bypass: Option<bool>, param: Option<(usize, f32)> },
+    /// Make a key of a track play another key's sound, `tune` semitones from where
+    /// that sound is (`Some((sound, tune))`), or give the key its own sound back.
+    SetTuned { track: Id, key: u8, tuned: Option<(u8, i8)> },
+    /// Swing a track's notes, or play them straight again (`Swing::default()`).
+    SetSwing { track: Id, swing: Swing },
     /// Gain on the mix of all tracks.
     SetMaster { gain: f32 },
     /// Replace the form of the piece. A section that is kept (same id) takes the
@@ -137,12 +146,16 @@ impl Command {
         match self {
             Command::AddTrack { .. } => "Add track",
             Command::RemoveTrack { .. } => "Remove track",
+            Command::DuplicateTrack { .. } => "Duplicate track",
             Command::MoveTrack { .. } => "Move track",
             Command::SetTrack { .. } => "Change track",
             Command::AddEffect { .. } => "Add effect",
             Command::RemoveEffect { .. } => "Remove effect",
             Command::MoveEffect { .. } => "Move effect",
             Command::SetEffect { .. } => "Change effect",
+            Command::SetTuned { tuned: Some(_), .. } => "Tune drum",
+            Command::SetTuned { tuned: None, .. } => "Remove tuned drum",
+            Command::SetSwing { .. } => "Change swing",
             Command::SetMaster { .. } => "Change master volume",
             Command::SetStructure { .. } => "Change structure",
             Command::AddSegment { .. } => "Add segment",
@@ -195,6 +208,38 @@ impl Command {
                 let i = c.track_index(*track).ok_or(EditError::NoSuchTrack(*track))?;
                 c.tracks.remove(i);
             }
+            Command::DuplicateTrack { track } => {
+                let i = c.track_index(*track).ok_or(EditError::NoSuchTrack(*track))?;
+                let mut copy = (*c.tracks[i]).clone();
+                copy.id = c.fresh_id();
+                copy.name = format!("{} copy", copy.name.trim_end());
+                for effect in &mut copy.effects {
+                    effect.id = c.fresh_id();
+                }
+                // Each group of linked segments becomes a group of the copy's own,
+                // sharing one new list of notes.
+                let mut groups: Vec<(Id, Id, Arc<Vec<Note>>)> = Vec::new();
+                for seg in &mut copy.segments {
+                    let seg = Arc::make_mut(seg);
+                    seg.id = c.fresh_id();
+                    let group = seg.link.and_then(|link| groups.iter().find(|(old, ..)| *old == link));
+                    match group {
+                        Some((_, link, notes)) => {
+                            seg.link = Some(*link);
+                            seg.notes = notes.clone();
+                        }
+                        None => {
+                            let notes: Vec<Note> = seg.notes.iter().map(|n| Note { id: c.fresh_id(), ..*n }).collect();
+                            seg.notes = Arc::new(notes);
+                            if let Some(old) = seg.link {
+                                seg.link = Some(seg.id);
+                                groups.push((old, seg.id, seg.notes.clone()));
+                            }
+                        }
+                    }
+                }
+                c.tracks.insert(i + 1, Arc::new(copy));
+            }
             Command::MoveTrack { track, index } => {
                 let i = c.track_index(*track).ok_or(EditError::NoSuchTrack(*track))?;
                 let t = c.tracks.remove(i);
@@ -220,6 +265,12 @@ impl Command {
                 if let Some(v) = solo {
                     t.solo = *v;
                 }
+            }
+
+            Command::SetSwing { track, swing } => {
+                let t = c.track_mut(*track)?;
+                t.swing = *swing;
+                t.swing.sanitize();
             }
 
             Command::AddEffect { track, effect, index } => {
@@ -255,6 +306,21 @@ impl Command {
                     let spec = e.kind.params().get(*index).ok_or(EditError::Invalid("no such effect setting"))?;
                     e.params.resize(e.kind.params().len(), 0.0);
                     e.params[*index] = if value.is_finite() { value.clamp(spec.min, spec.max) } else { spec.default };
+                }
+            }
+            Command::SetTuned { track, key, tuned } => {
+                if *key > 127 || tuned.is_some_and(|(sound, _)| sound > 127 || sound == *key) {
+                    return Err(EditError::Invalid("no such drum to tune"));
+                }
+                let t = c.track_mut(*track)?;
+                // A key can only stand for a sound that is a key's own.
+                if tuned.is_some_and(|(sound, _)| t.tuned.iter().any(|o| o.key == sound)) || (tuned.is_some() && t.tuned.iter().any(|o| o.sound == *key)) {
+                    return Err(EditError::Invalid("a tuned drum cannot be tuned again"));
+                }
+                t.tuned.retain(|o| o.key != *key);
+                if let Some((sound, tune)) = tuned {
+                    t.tuned.push(Tuned { key: *key, sound: *sound, tune: (*tune).clamp(-Tuned::RANGE, Tuned::RANGE) });
+                    t.tuned.sort_by_key(|o| o.key);
                 }
             }
             Command::SetMaster { gain } => {
@@ -300,11 +366,15 @@ impl Command {
                 }
                 let mut seg = segment.clone();
                 seg.len = seg.len.max(1);
+                if let Some(a) = &mut seg.audio {
+                    a.offset = if a.offset.is_finite() { a.offset.max(0.0) } else { 0.0 };
+                }
                 c.adopt_segment(&mut seg);
                 // A segment added into a link group takes on the group's music.
                 let group = c.tracks.iter().flat_map(|t| t.segments.iter()).find(|s| s.link.is_some() && s.link == seg.link);
                 if let Some(other) = group {
                     seg.notes = other.notes.clone();
+                    seg.audio = other.audio.clone();
                     seg.len = other.len;
                 }
                 c.put_segment(ti, Arc::new(seg));
@@ -342,6 +412,7 @@ impl Command {
                 s.link = *link;
                 if let Some(other) = group {
                     s.notes = other.notes.clone();
+                    s.audio = other.audio.clone();
                     s.len = other.len;
                 }
             }
@@ -357,6 +428,11 @@ impl Command {
                 let mut head = (*seg).clone();
                 let mut tail = Segment::new(seg.name.clone(), *at, seg.len - offset);
                 tail.id = c.fresh_id();
+                // The sound goes on in the tail from where the head leaves it.
+                tail.audio = seg.audio.clone().map(|mut a| {
+                    a.offset += c.tempo.tick_to_secs(*at) - c.tempo.tick_to_secs(seg.start);
+                    a
+                });
                 head.len = offset;
                 head.repeats = 0;
                 // The halves are no longer what the linked segments are.
@@ -374,6 +450,9 @@ impl Command {
                 let (tb, _) = c.locate_segment(*second).ok_or(EditError::NoSuchSegment(*second))?;
                 if ta != tb || first == second {
                     return Err(EditError::Invalid("segments to join must be two on one track"));
+                }
+                if [first, second].iter().any(|id| c.segment(**id).is_some_and(|s| s.audio.is_some())) {
+                    return Err(EditError::Invalid("recorded sound cannot be joined"));
                 }
                 let (_, a) = c.take_segment(*first)?;
                 let (_, b) = c.take_segment(*second)?;

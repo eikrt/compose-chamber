@@ -1,14 +1,17 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! VST3 plugin hosting: finding plugins, running them, and giving them to the
+//! engine as [`cc_engine::Processor`]s.
+//!
+//! All the unsafe code that talks to plugins is in this crate.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod com;
+mod editor;
+mod instance;
+mod module;
+mod rack;
+pub mod scan;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use editor::Desk;
+pub use instance::{Instance, Param, PluginProcessor};
+pub use module::{Module, PluginInfo};
+pub use rack::Rack;
+pub use scan::Catalog;

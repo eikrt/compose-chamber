@@ -1,4 +1,4 @@
-//! Piano roll: draw, move, resize, select, copy, velocity lane, snap, zoom.
+//! Piano roll: draw, move, resize, select, copy, velocity lane, snap, zoom, scrollbars.
 
 use crate::doc::Doc;
 use cc_score::{Command, Composition, Id, Note, PPQ, Quantize, Segment, Tick, quantize_tick};
@@ -13,6 +13,10 @@ const KEYS_W: f32 = 52.0;
 const RULER_H: f32 = 22.0;
 const VEL_H: f32 = 84.0;
 const EDGE: f32 = 6.0;
+/// Scrollbar thickness.
+const BAR: f32 = 12.0;
+/// Shortest scrollbar thumb.
+const THUMB_MIN: f32 = 18.0;
 
 pub const SNAPS: &[(&str, Tick)] = &[
     ("1/1", PPQ * 4),
@@ -51,6 +55,55 @@ enum Drag {
     Velocity { changed: HashMap<Id, u8>, last_x: f32 },
     Scrub,
     Keys { pitch: u8 },
+    /// Horizontal scrollbar thumb; the scrollable range is frozen while dragging.
+    HScroll { grab: f32, lo: f64, hi: f64 },
+    /// Vertical scrollbar thumb.
+    VScroll { grab: f32 },
+}
+
+/// One scrollbar: a track in pixels showing `view` out of `span` units.
+#[derive(Clone, Copy)]
+struct Bar {
+    track: (f32, f32),
+    view: f64,
+    span: f64,
+}
+
+impl Bar {
+    fn track_len(&self) -> f32 {
+        self.track.1 - self.track.0
+    }
+
+    fn thumb_len(&self) -> f32 {
+        let len = self.track_len();
+        if self.span <= 0.0 {
+            return len;
+        }
+        (len * (self.view / self.span) as f32).clamp(THUMB_MIN.min(len), len)
+    }
+
+    /// Pixel extent of the thumb when the view starts `offset` units into the span.
+    fn thumb(&self, offset: f64) -> (f32, f32) {
+        let (travel, room) = (self.track_len() - self.thumb_len(), self.span - self.view);
+        let at = if room > 0.0 { travel * (offset / room).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        (self.track.0 + at, self.track.0 + at + self.thumb_len())
+    }
+
+    /// Offset into the span that puts the thumb's leading edge at `pos`.
+    fn offset(&self, pos: f32) -> f64 {
+        let (travel, room) = (self.track_len() - self.thumb_len(), self.span - self.view);
+        if travel <= 0.0 || room <= 0.0 {
+            return 0.0;
+        }
+        ((pos - self.track.0) / travel).clamp(0.0, 1.0) as f64 * room
+    }
+
+    /// Where in the thumb a press at `pos` holds it; a press on the bare track
+    /// takes the thumb by its middle, so that it jumps to the pointer.
+    fn grab(&self, offset: f64, pos: f32) -> f32 {
+        let (a, b) = self.thumb(offset);
+        if (a..=b).contains(&pos) { pos - a } else { (b - a) / 2.0 }
+    }
 }
 
 /// Screen layout and the mapping between pixels and (tick, pitch).
@@ -60,6 +113,8 @@ pub struct Geom {
     pub ruler: Rect,
     pub keys: Rect,
     pub vel: Rect,
+    pub hbar: Rect,
+    pub vbar: Rect,
     px_per_tick: f64,
     key_h: f32,
     scroll_tick: f64,
@@ -216,18 +271,43 @@ impl PianoRoll {
     fn geom(&self, rect: Rect) -> Geom {
         let grid = Rect::from_min_max(
             pos2(rect.left() + KEYS_W, rect.top() + RULER_H),
-            pos2(rect.right(), (rect.bottom() - VEL_H).max(rect.top() + RULER_H + 20.0)),
+            pos2(
+                (rect.right() - BAR).max(rect.left() + KEYS_W + 20.0),
+                (rect.bottom() - VEL_H - BAR).max(rect.top() + RULER_H + 20.0),
+            ),
         );
+        let vel_bottom = (rect.bottom() - BAR).max(grid.bottom());
         Geom {
             grid,
-            ruler: Rect::from_min_max(pos2(grid.left(), rect.top()), pos2(rect.right(), grid.top())),
+            ruler: Rect::from_min_max(pos2(grid.left(), rect.top()), pos2(grid.right(), grid.top())),
             keys: Rect::from_min_max(pos2(rect.left(), grid.top()), pos2(grid.left(), grid.bottom())),
-            vel: Rect::from_min_max(pos2(grid.left(), grid.bottom()), rect.right_bottom()),
+            vel: Rect::from_min_max(pos2(grid.left(), grid.bottom()), pos2(grid.right(), vel_bottom)),
+            hbar: Rect::from_min_max(pos2(grid.left(), vel_bottom), pos2(grid.right(), rect.bottom())),
+            vbar: Rect::from_min_max(pos2(grid.right(), grid.top()), pos2(rect.right(), grid.bottom())),
             px_per_tick: self.px_per_tick,
             key_h: self.key_h,
             scroll_tick: self.scroll_tick,
             top_row: self.top_row,
         }
+    }
+
+    /// The horizontal scrollbar and the tick its span starts at. The span covers
+    /// the piece plus half a view of room, and whatever is in view beyond that.
+    fn h_bar(&self, g: &Geom, content_end: Tick) -> (Bar, f64) {
+        let view = g.grid.width() as f64 / self.px_per_tick;
+        let (lo, hi) = match self.drag {
+            Some(Drag::HScroll { lo, hi, .. }) => (lo, hi),
+            _ => {
+                let lo = (-40.0 / self.px_per_tick).min(self.scroll_tick);
+                (lo, (content_end as f64 + view / 2.0).max(self.scroll_tick + view))
+            }
+        };
+        (Bar { track: (g.hbar.left(), g.hbar.right()), view, span: hi - lo }, lo)
+    }
+
+    /// The vertical scrollbar, in key rows.
+    fn v_bar(&self, g: &Geom) -> Bar {
+        Bar { track: (g.vbar.top(), g.vbar.bottom()), view: (g.grid.height() / self.key_h) as f64, span: 128.0 }
     }
 
     fn selected_notes(&self, seg: &Segment) -> Vec<Note> {
@@ -335,6 +415,10 @@ impl PianoRoll {
         });
         if copy || cut {
             self.copy(doc);
+            if !self.clipboard.is_empty() {
+                // The window system hands a paste on only when its clipboard holds text.
+                ui.ctx().copy_text("notes".into());
+            }
         }
         if cut {
             self.delete_selection(doc);
@@ -430,6 +514,32 @@ impl PianoRoll {
             self.scroll_tick -= scroll.x as f64 / self.px_per_tick;
             self.top_row -= scroll.y / self.key_h;
         }
+
+        // Scrollbars.
+        let content_end = doc.comp().end();
+        let (pressed, pointer) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
+        if let Some(pos) = pointer {
+            let g = self.geom(rect);
+            if pressed && response.hovered() && self.drag.is_none() {
+                if g.hbar.contains(pos) {
+                    let (bar, lo) = self.h_bar(&g, content_end);
+                    let grab = bar.grab(self.scroll_tick - lo, pos.x);
+                    self.drag = Some(Drag::HScroll { grab, lo, hi: lo + bar.span });
+                } else if g.vbar.contains(pos) {
+                    let grab = self.v_bar(&g).grab(self.top_row as f64, pos.y);
+                    self.drag = Some(Drag::VScroll { grab });
+                }
+            }
+            match self.drag {
+                Some(Drag::HScroll { grab, .. }) => {
+                    let (bar, lo) = self.h_bar(&g, content_end);
+                    self.scroll_tick = lo + bar.offset(pos.x - grab);
+                }
+                Some(Drag::VScroll { grab }) => self.top_row = self.v_bar(&g).offset(pos.y - grab) as f32,
+                _ => {}
+            }
+        }
+
         if playing && self.follow && self.drag.is_none() {
             let g = self.geom(rect);
             let x = g.x(cursor);
@@ -598,7 +708,7 @@ impl PianoRoll {
         let seg_start = base_seg.start;
         let min_len = if grid > 1 { grid } else { 1 };
         match self.drag.as_mut() {
-            None => {}
+            None | Some(Drag::HScroll { .. } | Drag::VScroll { .. }) => {}
             Some(Drag::Scrub) => {
                 let t = snap_tick(doc.comp(), g.tick(pos.x).round() as Tick, grid, false).max(0);
                 out.push(RollEvent::Seek(t));
@@ -879,6 +989,33 @@ impl PianoRoll {
             let stroke = Stroke::new(1.5, Color32::from_rgb(255, 90, 70));
             painter.vline(cx, g.ruler.top()..=g.vel.bottom(), stroke);
         }
+
+        // Scrollbars, and the corners where they meet.
+        let track = Color32::from_gray(22);
+        painter.rect_filled(Rect::from_min_max(pos2(g.vbar.left(), g.ruler.top()), g.hbar.max.max(g.vbar.max)), 0.0, track);
+        painter.rect_filled(g.hbar, 0.0, track);
+        let thumb_color = |bar: Rect, dragged: bool| {
+            if dragged {
+                Color32::from_gray(150)
+            } else if self.drag.is_none() && hover.is_some_and(|p| bar.contains(p)) {
+                Color32::from_gray(120)
+            } else {
+                Color32::from_gray(84)
+            }
+        };
+        let (bar, lo) = self.h_bar(g, comp.end());
+        let (x0, x1) = bar.thumb(self.scroll_tick - lo);
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x0, g.hbar.top()), pos2(x1, g.hbar.bottom())).shrink(2.0),
+            3.0,
+            thumb_color(g.hbar, matches!(self.drag, Some(Drag::HScroll { .. }))),
+        );
+        let (y0, y1) = self.v_bar(g).thumb(self.top_row as f64);
+        painter.rect_filled(
+            Rect::from_min_max(pos2(g.vbar.left(), y0), pos2(g.vbar.right(), y1)).shrink(2.0),
+            3.0,
+            thumb_color(g.vbar, matches!(self.drag, Some(Drag::VScroll { .. }))),
+        );
     }
 }
 
@@ -1090,6 +1227,34 @@ mod tests {
         let g = rig.roll.geom.unwrap();
         rig.click(pos2(g.x(1930.0), g.ruler.center().y));
         assert!(rig.out.contains(&RollEvent::Seek(1920)), "{:?}", rig.out);
+    }
+
+    #[test]
+    fn scrollbars_scroll_without_touching_the_notes() {
+        let mut rig = Rig::new(vec![Note::new(0, 480, 60, 90)]);
+        let g = rig.roll.geom.unwrap();
+        let (tick, row) = (rig.roll.scroll_tick, rig.roll.top_row);
+
+        // Drag the horizontal thumb to the right, then all the way back.
+        let y = g.hbar.center().y;
+        rig.drag(pos2(g.hbar.left() + 20.0, y), pos2(g.hbar.left() + 200.0, y));
+        assert!(rig.roll.scroll_tick > tick + 1000.0, "{}", rig.roll.scroll_tick);
+        assert_eq!(rig.roll.top_row, row);
+        rig.drag(pos2(g.hbar.left() + 200.0, y), pos2(g.hbar.left() - 500.0, y));
+        assert_eq!(rig.roll.scroll_tick, -40.0 / rig.roll.px_per_tick);
+
+        // Vertical: down to the lowest key, and a press on the bare track jumps there.
+        let x = g.vbar.center().x;
+        rig.drag(pos2(x, g.vbar.center().y), pos2(x, g.vbar.bottom() + 300.0));
+        let g = rig.roll.geom.unwrap();
+        assert_eq!(g.pitch(g.grid.bottom() - 1.0), 0);
+        rig.click(pos2(x, g.vbar.top() + 2.0));
+        assert!(rig.roll.top_row < 5.0, "{}", rig.roll.top_row);
+
+        assert!(rig.roll.drag.is_none());
+        assert_eq!(rig.notes(), vec![(0, 480, 60, 90)]);
+        assert_eq!(rig.undo_steps(), 0);
+        assert!(rig.out.is_empty(), "{:?}", rig.out);
     }
 
     #[test]

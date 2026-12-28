@@ -3,6 +3,8 @@
 //! Each word is a section; `:n` plays it n times. Sections with the same name are
 //! repeats of each other. One pass of a section is as long as the longest segment
 //! labelled with its name, and shorter ones labelled so loop to fill the section.
+//! A segment can have several labels, as the words of its name: one labelled `A B`
+//! plays in every A and every B.
 //! A segment that has been unlinked (`free`) is left out of all this.
 
 use crate::doc::Doc;
@@ -55,7 +57,7 @@ fn sized(comp: &Composition) -> Vec<Section> {
     for s in comp.sections() {
         let times = s.times.max(1);
         let pass = *passes.entry(s.name.trim().to_lowercase()).or_insert_with(|| {
-            let longest = comp.tracks().iter().flat_map(|t| t.segments()).filter(|seg| !seg.free && same(&seg.name, &s.name)).map(|seg| seg.len).max();
+            let longest = comp.tracks().iter().flat_map(|t| t.segments()).filter(|seg| !seg.free && labelled(&seg.name, &s.name)).map(|seg| seg.len).max();
             match longest {
                 Some(len) => {
                     let from = comp.meter().bar_start(bar);
@@ -74,18 +76,20 @@ fn sized(comp: &Composition) -> Vec<Section> {
 /// Where Fill repeats would put a segment: the start it takes itself, and the starts
 /// of its copies.
 ///
-/// A segment labelled with a section's name ("A", any case) belongs to the sections of
-/// that name: sitting elsewhere, it moves to the first of them. Otherwise it belongs
-/// to the sections named like the one it sits in.
+/// A segment labelled with section names ("A", or "A B", any case) belongs to the
+/// sections of those names: sitting elsewhere, it moves to the first of them.
+/// Otherwise it belongs to the sections named like the one it sits in.
 fn plan(comp: &Composition, seg: &Segment) -> Option<(Tick, Vec<Tick>)> {
     let spans = comp.section_spans();
     let home = comp.section_at(seg.start);
-    let name = match spans.iter().find(|s| same(&s.section.name, &seg.name)) {
-        Some(labelled) => &labelled.section.name,
-        None => &home.as_ref()?.section.name,
-    };
-    let mut places = spans.iter().filter(|s| same(&s.section.name, name));
-    let (own, offset) = match home.filter(|h| same(&h.section.name, name)) {
+    let by_label = spans.iter().any(|s| labelled(&seg.name, &s.section.name));
+    let around = home.as_ref().map(|h| h.section.name.clone());
+    if !by_label && around.is_none() {
+        return None;
+    }
+    let belongs = |name: &str| if by_label { labelled(&seg.name, name) } else { around.as_deref().is_some_and(|a| same(a, name)) };
+    let mut places = spans.iter().filter(|s| belongs(&s.section.name));
+    let (own, offset) = match home.filter(|h| belongs(&h.section.name)) {
         Some(h) => (h.section.id, seg.start - h.start),
         None => (places.clone().next()?.section.id, 0),
     };
@@ -100,33 +104,64 @@ fn held(comp: &Composition, lane: &Track, start: Tick) -> bool {
     comp.section_at(start).is_some_and(|span| lane.segments().iter().any(|s| s.free && (span.start..span.end).contains(&s.start)))
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub fn same(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// The labels of a segment: the words of its name.
+pub fn labels(name: &str) -> impl Iterator<Item = &str> {
+    name.split(|c: char| c.is_whitespace() || c == ',').filter(|word| !word.is_empty())
+}
+
+/// Whether a segment's name labels it with a section's name.
+pub fn labelled(segment: &str, section: &str) -> bool {
+    same(segment, section) || labels(segment).any(|label| same(label, section))
+}
+
+/// Whether two segments have the same labels, in any order.
+pub fn same_labels(a: &str, b: &str) -> bool {
+    labels(a).all(|label| labelled(b, label)) && labels(b).all(|label| labelled(a, label))
 }
 
 /// The edits that make the piece follow its form. Sections take the length of their
 /// music (see [`sized`]). A segment labelled "A" moves into the first A and gets a
 /// linked copy in each other A, on its own track, and each of them repeats to the end
-/// of its section: four times in an `A:4`, more if it is shorter than a pass. Nothing
-/// is done for a label used by several different segments on one track (which of them
+/// of its section: four times in an `A:4`, more if it is shorter than a pass. One
+/// labelled "A B" gets its copies in every A and every B. Nothing is done for a
+/// segment that shares a label with a different segment on its track (which of them
 /// is "the" A is not ours to say), nor for what is already in place. Unlinked segments
 /// are not touched, and the section one sits in gets no copy on its track.
 pub fn place_commands(comp: &Composition) -> Vec<Command> {
     // One segment, or one linked group, per track and section name.
     let mut picked: Vec<(Id, Id, bool)> = Vec::new();
     for track in comp.tracks() {
+        let group = |seg: &Segment| seg.link.unwrap_or(seg.id);
+        let names = |seg: &Segment| -> Vec<String> {
+            let mut names: Vec<String> =
+                comp.sections().iter().filter(|s| labelled(&seg.name, &s.name)).map(|s| s.name.trim().to_lowercase()).collect();
+            names.sort();
+            names.dedup();
+            names
+        };
         let mut by_name: HashMap<String, Vec<&Segment>> = HashMap::new();
         for seg in track.segments().iter().filter(|s| !s.free) {
-            if let Some(section) = comp.sections().iter().find(|s| same(&s.name, &seg.name)) {
-                by_name.entry(section.name.trim().to_lowercase()).or_default().push(seg);
+            for name in names(seg) {
+                by_name.entry(name).or_default().push(seg);
             }
         }
-        for segs in by_name.values() {
-            let first = segs[0];
-            if segs.iter().all(|s| s.id == first.id || (s.link.is_some() && s.link == first.link)) {
-                picked.push((track.id, first.id, segs.len() == 1));
+        // A segment is placed when it is the only one, or one linked group, under each of its labels.
+        let clear = |seg: &Segment| {
+            let names = names(seg);
+            !names.is_empty() && names.iter().all(|name| by_name[name].iter().all(|s| group(s) == group(seg)))
+        };
+        let mut groups: Vec<(Id, Id, usize)> = Vec::new();
+        for seg in track.segments().iter().filter(|s| !s.free && clear(s)) {
+            match groups.iter_mut().find(|(key, ..)| *key == group(seg)) {
+                Some((.., count)) => *count += 1,
+                None => groups.push((group(seg), seg.id, 1)),
             }
         }
+        picked.extend(groups.into_iter().map(|(_, first, count)| (track.id, first, count == 1)));
     }
     picked.sort_by_key(|(_, seg, _)| *seg);
 
@@ -177,7 +212,7 @@ pub fn place_commands(comp: &Composition) -> Vec<Command> {
         let Some(seg) = work.segment(*id).cloned() else { continue };
         let Some(lane) = work.tracks().iter().find(|t| t.id == *track).cloned() else { continue };
         for s in lane.segments().iter().filter(|s| s.id == seg.id || (seg.link.is_some() && s.link == seg.link)) {
-            let Some(span) = work.section_at(s.start).filter(|span| same(&span.section.name, &s.name)) else { continue };
+            let Some(span) = work.section_at(s.start).filter(|span| labelled(&s.name, &span.section.name)) else { continue };
             let end = lane.segments().iter().filter(|o| o.free && o.start > s.start).map(|o| o.start).fold(span.end, Tick::min);
             let repeats = (((end - s.start) / s.len).max(1) - 1) as u32;
             if repeats != s.repeats {
@@ -315,6 +350,33 @@ mod tests {
         assert!(apply_placed(&mut doc, Some(Command::SetStructure { sections: form })));
         let starts: Vec<(Tick, u32)> = doc.comp().tracks()[0].segments().iter().map(|s| (s.start, s.repeats + 1)).collect();
         assert_eq!(starts, [(0, 5), (10 * bar, 1), (11 * bar, 2)]);
+    }
+
+    #[test]
+    fn a_segment_with_several_labels_plays_in_each_of_their_sections() {
+        let bar = 4 * PPQ;
+        let drums = Track::new("d", Instrument::None)
+            .with_segment(Segment::new("a b", 0, bar).with_notes(vec![Note::new(0, PPQ, 36, 100)]))
+            .with_segment(Segment::new("c", 0, 2 * bar));
+        let melody = Track::new("m", Instrument::None).with_segment(Segment::new("A", 0, 2 * bar)).with_segment(Segment::new("B, C", 2 * bar, bar));
+        let comp = Command::AddTrack { track: drums, index: None }.apply(&Composition::default()).unwrap();
+        let mut doc = Doc::new(Command::AddTrack { track: melody, index: None }.apply(&comp).unwrap());
+        let form = parse("a:2 b c a", &[]).unwrap();
+        assert!(apply_placed(&mut doc, Some(Command::SetStructure { sections: form })));
+        assert_eq!(names(doc.comp().sections()), [("a", 4), ("b", 1), ("c", 2), ("a", 2)]);
+        let lane = |doc: &Doc, t: usize| -> Vec<(String, Tick, u32, usize)> {
+            doc.comp().tracks()[t].segments().iter().map(|s| (s.name.clone(), s.start, s.repeats + 1, s.notes().len())).collect()
+        };
+        // The drum bar loops under both a's and the b, as one linked piece of music.
+        assert_eq!(lane(&doc, 0), [("a b".to_string(), 0, 4, 1), ("a b".into(), 4 * bar, 1, 1), ("c".into(), 5 * bar, 1, 0), ("a b".into(), 7 * bar, 2, 1)]);
+        assert_eq!(lane(&doc, 1), [("A".to_string(), 0, 2, 0), ("B, C".into(), 4 * bar, 1, 0), ("B, C".into(), 5 * bar, 2, 0), ("A".into(), 7 * bar, 1, 0)]);
+        assert!(place_commands(doc.comp()).is_empty());
+        // A second, different b on the drum track: which is "the" b is not ours to say,
+        // so neither is placed from then on.
+        let track = doc.comp().tracks()[0].id;
+        assert!(doc.apply(Command::AddSegment { track, segment: Segment::new("B", 20 * bar, bar) }));
+        assert!(place_commands(doc.comp()).is_empty());
+        assert!(same_labels("a  B", "b,A") && !same_labels("a b", "a"));
     }
 
     #[test]

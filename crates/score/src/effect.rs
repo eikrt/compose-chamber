@@ -1,7 +1,7 @@
 //! Effects on a track's mixer strip: what they are and what can be set on them.
 //! The sound itself is made in the engine.
 
-use crate::model::Id;
+use crate::model::{Id, PluginRef};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -11,6 +11,12 @@ pub enum EffectKind {
     Compressor,
     Delay,
     Reverb,
+    /// The sound as if played faster: higher and brighter. Its timing stays in step.
+    SpeedUp,
+    /// The sound as if played slower: lower and darker. Its timing stays in step.
+    SlowDown,
+    /// A plugin, named by [`Effect::plugin`]. It keeps its own settings.
+    Plugin,
 }
 
 /// One setting of an effect.
@@ -30,7 +36,9 @@ const fn spec(name: &'static str, min: f32, max: f32, default: f32, unit: &'stat
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 4] = [EffectKind::Eq, EffectKind::Compressor, EffectKind::Delay, EffectKind::Reverb];
+    /// The built-in effects.
+    pub const ALL: [EffectKind; 6] =
+        [EffectKind::Eq, EffectKind::Compressor, EffectKind::Delay, EffectKind::Reverb, EffectKind::SpeedUp, EffectKind::SlowDown];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -38,6 +46,9 @@ impl EffectKind {
             EffectKind::Compressor => "Compressor",
             EffectKind::Delay => "Delay",
             EffectKind::Reverb => "Reverb",
+            EffectKind::SpeedUp => "Speed Up",
+            EffectKind::SlowDown => "Slow Down",
+            EffectKind::Plugin => "Plugin",
         }
     }
 
@@ -79,6 +90,21 @@ impl EffectKind {
                 ];
                 P
             }
+            EffectKind::SpeedUp => {
+                const P: &[ParamSpec] = &[
+                spec("Speed", 1.0, 2.0, 1.25, "x", true),
+                spec("Mix", 0.0, 1.0, 1.0, "", false),
+                ];
+                P
+            }
+            EffectKind::SlowDown => {
+                const P: &[ParamSpec] = &[
+                spec("Speed", 0.5, 1.0, 0.8, "x", true),
+                spec("Mix", 0.0, 1.0, 1.0, "", false),
+                ];
+                P
+            }
+            EffectKind::Plugin => &[],
         }
     }
 }
@@ -92,16 +118,32 @@ pub struct Effect {
     pub bypass: bool,
     /// One value per entry of [`EffectKind::params`].
     pub params: Vec<f32>,
+    /// The plugin, for [`EffectKind::Plugin`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginRef>,
 }
 
 impl Effect {
     /// An effect at its default settings.
     pub fn new(kind: EffectKind) -> Effect {
-        Effect { id: Id::NEW, kind, bypass: false, params: kind.params().iter().map(|p| p.default).collect() }
+        Effect { id: Id::NEW, kind, bypass: false, params: kind.params().iter().map(|p| p.default).collect(), plugin: None }
+    }
+
+    /// A plugin as an effect.
+    pub fn plugin(plugin: PluginRef) -> Effect {
+        Effect { id: Id::NEW, kind: EffectKind::Plugin, bypass: false, params: Vec::new(), plugin: Some(plugin) }
+    }
+
+    /// What to call it in a list.
+    pub fn name(&self) -> &str {
+        self.plugin.as_ref().map_or(self.kind.name(), |p| p.name.as_str())
     }
 
     /// Bring the settings to the right count and within range (after loading a file).
     pub(crate) fn sanitize(&mut self) {
+        if self.kind != EffectKind::Plugin {
+            self.plugin = None;
+        }
         let specs = self.kind.params();
         self.params.resize(specs.len(), 0.0);
         for (value, spec) in self.params.iter_mut().zip(specs) {

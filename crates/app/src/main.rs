@@ -2,12 +2,14 @@ mod app;
 mod arrange;
 mod audio;
 mod cli;
+mod clips;
 mod config;
 mod doc;
 mod drums;
 mod form;
 mod midi_in;
 mod pianoroll;
+mod plugins;
 mod staff;
 
 use anyhow::Result;

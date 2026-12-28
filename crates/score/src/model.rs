@@ -3,8 +3,8 @@
 //! Snapshots share structure: a `Composition` clone copies only a few `Arc`s, and an
 //! edit copies just the track and segment it touches.
 
-use crate::effect::Effect;
-use crate::time::{MeterMap, TempoMap, Tick};
+use crate::effect::{Effect, EffectKind};
+use crate::time::{MeterMap, Swing, TempoMap, Tick};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -127,7 +127,24 @@ impl Note {
     }
 }
 
-/// A stretch of notes on a track.
+/// Recorded or imported sound in a segment. It plays at its own speed from the start
+/// of each pass, whatever the tempo, and is cut where the pass ends.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioClip {
+    /// File name in the project's `audio` folder.
+    pub file: String,
+    /// Seconds into the file at which the segment starts.
+    #[serde(default)]
+    pub offset: f64,
+}
+
+impl AudioClip {
+    pub fn new(file: impl Into<String>) -> AudioClip {
+        AudioClip { file: file.into(), offset: 0.0 }
+    }
+}
+
+/// A stretch of notes or recorded sound on a track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub id: Id,
@@ -146,6 +163,9 @@ pub struct Segment {
     /// by the sections of the piece, whatever its label.
     #[serde(default)]
     pub free: bool,
+    /// Recorded sound, on an audio track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioClip>,
     /// Sorted by `(start, pitch, id)`.
     pub(crate) notes: Arc<Vec<Note>>,
 }
@@ -160,8 +180,14 @@ impl Segment {
             repeats: 0,
             link: None,
             free: false,
+            audio: None,
             notes: Arc::new(Vec::new()),
         }
+    }
+
+    pub fn with_audio(mut self, audio: AudioClip) -> Segment {
+        self.audio = Some(audio);
+        self
     }
 
     /// Build a segment with notes. Ids are assigned when the segment is added.
@@ -202,6 +228,8 @@ impl Segment {
 pub enum Instrument {
     #[default]
     None,
+    /// An audio track: its segments hold recorded or imported sound.
+    Audio,
     SoundFont {
         /// `None` uses the application's default SoundFont.
         path: Option<PathBuf>,
@@ -209,6 +237,20 @@ pub enum Instrument {
         bank: u8,
         program: u8,
     },
+    /// A plugin instrument. Its settings are kept by the plugin, not in the score.
+    Plugin(PluginRef),
+}
+
+/// Which plugin, by what it is. Where it was last found is only a hint: the class
+/// id is what names it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PluginRef {
+    /// The plugin's class id, as 32 hex digits.
+    pub uid: String,
+    pub name: String,
+    /// The bundle it was loaded from when it was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
 }
 
 impl Instrument {
@@ -219,6 +261,20 @@ impl Instrument {
     pub fn drums() -> Instrument {
         Instrument::SoundFont { path: None, bank: 128, program: 0 }
     }
+}
+
+/// A copy of a drum sound at another pitch: notes on `key` play the sound of the
+/// key `sound`, `tune` semitones away from where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Tuned {
+    pub key: u8,
+    pub sound: u8,
+    pub tune: i8,
+}
+
+impl Tuned {
+    /// Furthest a sound can be tuned, in semitones either way.
+    pub const RANGE: i8 = 36;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -232,9 +288,15 @@ pub struct Track {
     pub pan: f32,
     pub mute: bool,
     pub solo: bool,
+    /// How the track's notes are swung when played.
+    #[serde(default, skip_serializing_if = "Swing::is_straight")]
+    pub swing: Swing,
     /// Effects after the instrument, in order.
     #[serde(default)]
     pub(crate) effects: Vec<Effect>,
+    /// Keys that play another key's sound at a pitch of their own, sorted by key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tuned: Vec<Tuned>,
     pub(crate) segments: Vec<Arc<Segment>>,
 }
 
@@ -248,7 +310,9 @@ impl Track {
             pan: 0.0,
             mute: false,
             solo: false,
+            swing: Swing::default(),
             effects: Vec::new(),
+            tuned: Vec::new(),
             segments: Vec::new(),
         }
     }
@@ -264,6 +328,15 @@ impl Track {
 
     pub fn effects(&self) -> &[Effect] {
         &self.effects
+    }
+
+    pub fn tuned(&self) -> &[Tuned] {
+        &self.tuned
+    }
+
+    /// The key whose sound a key plays, and how far from its own pitch.
+    pub fn sound_of(&self, key: u8) -> (u8, i8) {
+        self.tuned.iter().find(|t| t.key == key).map_or((key, 0), |t| (t.sound, t.tune))
     }
 }
 
@@ -394,6 +467,15 @@ impl Composition {
         self.tracks.iter().flat_map(|t| t.segments.iter()).map(|s| s.end()).max().unwrap_or(0).max(form)
     }
 
+    /// Every audio file the piece uses, once each.
+    pub fn audio_files(&self) -> Vec<&str> {
+        let mut files: Vec<&str> =
+            self.tracks.iter().flat_map(|t| t.segments.iter()).filter_map(|s| s.audio.as_ref()).map(|a| a.file.as_str()).collect();
+        files.sort_unstable();
+        files.dedup();
+        files
+    }
+
     pub fn note_count(&self) -> usize {
         self.tracks.iter().flat_map(|t| t.segments.iter()).map(|s| s.notes.len()).sum()
     }
@@ -429,12 +511,15 @@ impl Composition {
     pub(crate) fn spread_link(&mut self, segment: Id) {
         let Some(source) = self.segment(segment).filter(|s| s.link.is_some()).cloned() else { return };
         for track in &mut self.tracks {
-            let stale = |s: &Arc<Segment>| s.link == source.link && s.id != source.id && (!Arc::ptr_eq(&s.notes, &source.notes) || s.len != source.len);
+            let stale = |s: &Arc<Segment>| {
+                s.link == source.link && s.id != source.id && (!Arc::ptr_eq(&s.notes, &source.notes) || s.len != source.len || s.audio != source.audio)
+            };
             if track.segments.iter().any(stale) {
                 for seg in Arc::make_mut(track).segments.iter_mut().filter(|s| stale(s)) {
                     let seg = Arc::make_mut(seg);
                     // The same list, shared: linked segments also share note ids.
                     seg.notes = source.notes.clone();
+                    seg.audio = source.audio.clone();
                     seg.len = source.len;
                 }
             }
@@ -449,7 +534,13 @@ impl Composition {
         }
         max = self.sections.iter().fold(max, |m, s| m.max(s.id.0));
         for t in &mut self.tracks {
-            if t.effects.iter().any(|e| e.params.len() != e.kind.params().len()) {
+            let bad = |s: &Arc<Segment>| s.audio.as_ref().is_some_and(|a| !a.offset.is_finite() || a.offset < 0.0);
+            if t.segments.iter().any(bad) {
+                for s in Arc::make_mut(t).segments.iter_mut().filter(|s| bad(s)) {
+                    Arc::make_mut(s).audio.as_mut().unwrap().offset = 0.0;
+                }
+            }
+            if t.effects.iter().any(|e| e.params.len() != e.kind.params().len() || e.plugin.is_some() != (e.kind == EffectKind::Plugin)) {
                 Arc::make_mut(t).effects.iter_mut().for_each(Effect::sanitize);
             }
             max = t.effects.iter().fold(max, |m, e| m.max(e.id.0));

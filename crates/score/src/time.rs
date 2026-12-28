@@ -194,9 +194,91 @@ impl MeterMap {
     }
 }
 
+/// A swung feel: of each pair of grid steps the first is stretched and the second
+/// squeezed. It changes when notes are played, not where they are written.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Swing {
+    /// The swung step in ticks: `PPQ / 2` swings eighths, `PPQ / 4` sixteenths.
+    pub grid: Tick,
+    /// Share of a pair taken by its first step: 0.5 is straight, 2/3 a triplet feel.
+    pub amount: f32,
+}
+
+impl Default for Swing {
+    fn default() -> Self {
+        Swing { grid: PPQ / 4, amount: Swing::STRAIGHT }
+    }
+}
+
+impl Swing {
+    pub const STRAIGHT: f32 = 0.5;
+    /// The hardest swing: the off-beat a quarter of a pair before the next beat.
+    pub const MAX: f32 = 0.75;
+
+    pub fn is_straight(&self) -> bool {
+        self.grid < 1 || self.amount <= Swing::STRAIGHT
+    }
+
+    pub(crate) fn sanitize(&mut self) {
+        self.grid = self.grid.max(1);
+        self.amount = if self.amount.is_finite() { self.amount.clamp(Swing::STRAIGHT, Swing::MAX) } else { Swing::STRAIGHT };
+    }
+
+    /// Where a tick counted from the start of a bar is played. Time is bent evenly
+    /// within each step, so notes off the grid keep their order.
+    pub fn warp(&self, tick: Tick) -> Tick {
+        if self.is_straight() {
+            return tick;
+        }
+        let pair = 2 * self.grid;
+        let (base, p) = (tick.div_euclid(pair) * pair, tick.rem_euclid(pair));
+        let split = (self.amount.min(Swing::MAX) as f64 * pair as f64).round() as Tick;
+        base + if p < self.grid { p * split / self.grid } else { split + (p - self.grid) * (pair - split) / self.grid }
+    }
+
+    /// Where a tick of the piece is played. Pairs are counted from the bar line; a
+    /// step left over at the end of a bar is played straight.
+    pub fn at(&self, meter: &MeterMap, tick: Tick) -> Tick {
+        if self.is_straight() {
+            return tick;
+        }
+        let (_, start, sig) = meter.bar_at(tick);
+        let pair = 2 * self.grid;
+        let rel = tick - start;
+        if rel.div_euclid(pair) * pair + pair > sig.bar_ticks() {
+            return tick;
+        }
+        start + self.warp(rel)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swing_delays_the_off_beat_and_keeps_the_beat() {
+        let s = Swing { grid: 240, amount: 2.0 / 3.0 };
+        assert_eq!([0, 240, 480, 720, 960].map(|t| s.warp(t)), [0, 320, 480, 800, 960]);
+        // Between steps time is bent evenly, and never runs backwards.
+        assert_eq!(s.warp(120), 160);
+        assert_eq!(s.warp(360), 400);
+        assert!((0..2000).all(|t| s.warp(t) <= s.warp(t + 1)));
+        assert_eq!(Swing::default().warp(240), 240);
+    }
+
+    #[test]
+    fn swing_counts_from_the_bar_line() {
+        let mut m = MeterMap::default();
+        m.set(0, TimeSig { num: 3, den: 8 });
+        let s = Swing { grid: 480, amount: 0.75 };
+        // A 3/8 bar holds one pair of eighths and a step left over.
+        assert_eq!(s.at(&m, 480), 720);
+        assert_eq!(s.at(&m, 960), 960);
+        assert_eq!(s.at(&m, 1200), 1200);
+        assert_eq!(s.at(&m, 1440), 1440);
+        assert_eq!(s.at(&m, 1440 + 480), 1440 + 720);
+    }
 
     #[test]
     fn tempo_conversions_invert() {

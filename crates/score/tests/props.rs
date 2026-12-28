@@ -293,3 +293,52 @@ fn the_piece_lasts_as_long_as_its_form() {
     let comp = Command::SetStructure { sections: form }.apply(&comp).unwrap();
     assert_eq!(comp.end(), 12 * bar);
 }
+
+#[test]
+fn a_duplicated_track_is_the_same_music_on_its_own() {
+    use cc_score::*;
+    let bar = 4 * PPQ;
+    let track = Track::new("Bass", Instrument::general_midi(33))
+        .with_segment(Segment::new("a", 0, bar).with_notes(vec![Note::new(0, PPQ, 40, 100), Note::new(PPQ, PPQ, 43, 90)]))
+        .with_segment(Segment::new("a", 2 * bar, bar))
+        .with_segment(Segment::new("b", bar, bar).with_notes(vec![Note::new(0, PPQ, 45, 100)]));
+    let comp = Command::AddTrack { track, index: None }.apply(&Composition::default()).unwrap();
+    let comp = Command::AddTrack { track: Track::new("Last", Instrument::None), index: None }.apply(&comp).unwrap();
+    let id = comp.tracks()[0].id;
+    let (first, third) = (comp.tracks()[0].segments()[0].id, comp.tracks()[0].segments()[2].id);
+    let link = |segment| Command::SetLink { segment, link: Some(first) };
+    let comp = Command::Batch { label: "link".into(), commands: vec![link(first), link(third)] }.apply(&comp).unwrap();
+    let comp = Command::AddEffect { track: id, effect: Effect::new(EffectKind::Reverb), index: None }.apply(&comp).unwrap();
+    let comp = Command::SetTrack { track: id, name: None, instrument: None, gain: Some(0.5), pan: Some(-0.25), mute: None, solo: None }.apply(&comp).unwrap();
+
+    let both = Command::DuplicateTrack { track: id }.apply(&comp).unwrap();
+    let names: Vec<&str> = both.tracks().iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["Bass", "Bass copy", "Last"]);
+    let (old, new) = (&both.tracks()[0], &both.tracks()[1]);
+    assert_eq!(**old, *comp.tracks()[0]);
+    assert_eq!((new.instrument.clone(), new.gain, new.pan), (old.instrument.clone(), 0.5, -0.25));
+    assert_eq!(new.effects().len(), 1);
+    assert_eq!(new.effects()[0].params, old.effects()[0].params);
+    let shape = |t: &Track| -> Vec<(String, Tick, Tick, Vec<(Tick, u8)>)> {
+        t.segments().iter().map(|s| (s.name.clone(), s.start, s.len, s.notes().iter().map(|n| (n.start, n.pitch)).collect())).collect()
+    };
+    assert_eq!(shape(new), shape(old));
+    // No id is used twice.
+    let mut ids: Vec<Id> = both.tracks().iter().flat_map(|t| {
+        let inner = t.segments().iter().flat_map(|s| std::iter::once(s.id).chain(s.notes().iter().map(|n| n.id)));
+        std::iter::once(t.id).chain(t.effects().iter().map(|e| e.id)).chain(inner).collect::<Vec<_>>()
+    }).collect();
+    // Linked segments share their notes, ids and all: the two pairs count once each.
+    ids.sort();
+    let all = ids.len();
+    ids.dedup();
+    assert_eq!(all - ids.len(), 4);
+    // An edit to the copy changes its linked pair, and nothing on the track it came from.
+    let copied = new.segments()[0].id;
+    assert_eq!(new.segments()[2].link, Some(copied));
+    let edited = Command::AddNotes { segment: copied, notes: vec![Note::new(2 * PPQ, PPQ, 47, 100)] }.apply(&both).unwrap();
+    let counts = |t: &Track| -> Vec<usize> { t.segments().iter().map(|s| s.notes().len()).collect() };
+    assert_eq!(counts(&edited.tracks()[1]), [3, 1, 3]);
+    assert_eq!(counts(&edited.tracks()[0]), [2, 1, 2]);
+    assert!(Command::DuplicateTrack { track: Id(u64::MAX) }.apply(&both).is_err());
+}

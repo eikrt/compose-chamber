@@ -1,10 +1,12 @@
-//! The built-in effects of a mixer strip: EQ, compressor, delay and reverb.
+//! The built-in effects of a mixer strip: EQ, compressor, delay, reverb, and speed up
+//! and slow down.
 //!
 //! Settings and their order come from [`cc_score::EffectKind::params`]. All memory is
 //! taken when an effect is built; processing and changing settings never allocate.
 
 use crate::engine::Slot;
-use crate::processor::{Processor, TimedEvent};
+use crate::processor::{PluginSource, Processor, TimedEvent};
+use anyhow::{Context, Result};
 use cc_score::{Effect, EffectKind, Track};
 use std::f32::consts::TAU;
 
@@ -13,23 +15,49 @@ fn db_to_gain(db: f32) -> f32 {
 }
 
 /// Build the processor for an effect at its saved settings.
-pub fn build(effect: &Effect, sample_rate: u32) -> Box<dyn Processor> {
+pub fn build(effect: &Effect, sample_rate: u32, plugins: &mut dyn PluginSource) -> Result<Box<dyn Processor>> {
     let rate = sample_rate.max(1) as f32;
     let mut processor: Box<dyn Processor> = match effect.kind {
+        EffectKind::Plugin => {
+            let plugin = effect.plugin.as_ref().context("effect names no plugin")?;
+            return plugins.plugin(effect.id, plugin, sample_rate);
+        }
         EffectKind::Eq => Box::new(Eq::new(rate)),
         EffectKind::Compressor => Box::new(Compressor::new(rate)),
         EffectKind::Delay => Box::new(Delay::new(rate)),
         EffectKind::Reverb => Box::new(Reverb::new(rate)),
+        EffectKind::SpeedUp => Box::new(Varispeed::new(rate, 1.25)),
+        EffectKind::SlowDown => Box::new(Varispeed::new(rate, 0.8)),
     };
     for (index, spec) in effect.kind.params().iter().enumerate() {
         processor.set_param(index, effect.params.get(index).copied().unwrap_or(spec.default));
     }
-    processor
+    Ok(processor)
 }
 
-/// The effect chain of a track.
-pub fn chain(track: &Track, sample_rate: u32) -> Vec<Slot> {
-    track.effects().iter().map(|e| Slot { processor: build(e, sample_rate), bypass: e.bypass }).collect()
+/// Stands in for an effect that could not be built: the sound passes untouched.
+struct Through;
+
+impl Processor for Through {
+    fn process(&mut self, _events: &[TimedEvent], _left: &mut [f32], _right: &mut [f32]) {}
+
+    fn reset(&mut self) {}
+}
+
+/// The effect chain of a track. An effect that cannot be built lets the sound
+/// through and is reported in `warnings`, so the chain keeps its positions.
+pub fn chain(track: &Track, sample_rate: u32, plugins: &mut dyn PluginSource, warnings: &mut Vec<String>) -> Vec<Slot> {
+    track
+        .effects()
+        .iter()
+        .map(|e| {
+            let processor = build(e, sample_rate, plugins).unwrap_or_else(|err| {
+                warnings.push(format!("{}: {}: {err:#}", track.name, e.name()));
+                Box::new(Through)
+            });
+            Slot { processor, bypass: e.bypass }
+        })
+        .collect()
 }
 
 // ---- EQ ----
@@ -340,6 +368,84 @@ impl Processor for Reverb {
     }
 }
 
+// ---- speed up, slow down ----
+
+/// How much sound each pass of a read head covers, in seconds.
+const VARISPEED_WINDOW: f32 = 0.05;
+
+/// The sound of a tape played faster or slower, without leaving the beat: two heads
+/// read a short memory of the sound at the changed speed, half a window apart, and
+/// each fades out as it reaches the end of its window while the other takes over.
+/// The sound comes out about half a window late.
+struct Varispeed {
+    /// Speed, mix.
+    params: [f32; 2],
+    lines: [Vec<f32>; 2],
+    at: usize,
+    /// The window in frames.
+    window: f32,
+    /// Where the first head is in its window, 0 to 1.
+    phase: f32,
+}
+
+impl Varispeed {
+    fn new(rate: f32, speed: f32) -> Varispeed {
+        let window = (rate * VARISPEED_WINDOW).max(8.0);
+        let len = window as usize + 4;
+        Varispeed { params: [speed, 1.0], lines: [vec![0.0; len], vec![0.0; len]], at: 0, window, phase: 0.0 }
+    }
+}
+
+impl Processor for Varispeed {
+    fn process(&mut self, _events: &[TimedEvent], left: &mut [f32], right: &mut [f32]) {
+        let [speed, mix] = self.params;
+        let len = self.lines[0].len();
+        // At the speed it was played there is nothing to do, and reading it back late
+        // would only add an echo. The memory still fills, ready for a change of speed.
+        let through = (speed - 1.0).abs() < 1e-3;
+        // A head reading faster than the sound arrives closes in on the newest sample.
+        let step = (1.0 - speed) / self.window;
+        for j in 0..left.len() {
+            let heads = [self.phase, (self.phase + 0.5).fract()];
+            for (line, x) in self.lines.iter_mut().zip([&mut left[j], &mut right[j]]) {
+                line[self.at] = *x;
+                if through {
+                    continue;
+                }
+                let mut wet = 0.0;
+                for head in heads {
+                    let back = 1.0 + head * self.window;
+                    let whole = back as usize;
+                    let t = back - whole as f32;
+                    let a = line[(self.at + len - whole) % len];
+                    let b = line[(self.at + len - whole - 1) % len];
+                    let fade = (std::f32::consts::PI * head).sin();
+                    wet += (a + (b - a) * t) * fade * fade;
+                }
+                *x = *x * (1.0 - mix) + wet * mix;
+            }
+            self.at = (self.at + 1) % len;
+            self.phase = (self.phase + step).rem_euclid(1.0);
+        }
+    }
+
+    fn reset(&mut self) {}
+
+    fn param_count(&self) -> usize {
+        self.params.len()
+    }
+
+    fn param(&self, index: usize) -> f32 {
+        self.params.get(index).copied().unwrap_or(0.0)
+    }
+
+    fn set_param(&mut self, index: usize, value: f32) {
+        if let Some(p) = self.params.get_mut(index) {
+            *p = value;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,7 +455,7 @@ mod tests {
         for &(i, v) in set {
             effect.params[i] = v;
         }
-        let mut p = build(&effect, 48000);
+        let mut p = build(&effect, 48000, &mut crate::NoPlugins).unwrap();
         let mut left: Vec<f32> = (0..frames).map(&input).collect();
         let mut right = left.clone();
         for (l, r) in left.chunks_mut(256).zip(right.chunks_mut(256)) {
@@ -407,5 +513,30 @@ mod tests {
         // Fully dry, it leaves the sound alone.
         let dry = run(EffectKind::Reverb, &[(2, 0.0)], sine(440.0), 4800);
         assert!((peak(&dry) - 0.5).abs() < 0.001);
+    }
+
+    /// The pitch of a steady tone, from how often it crosses zero going up.
+    fn pitch(samples: &[f32]) -> f32 {
+        let crossings = samples.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        crossings as f32 * 48000.0 / samples.len() as f32
+    }
+
+    #[test]
+    fn speed_up_raises_the_pitch_and_slow_down_lowers_it() {
+        let up = run(EffectKind::SpeedUp, &[(0, 1.5)], sine(440.0), 2 * 48000);
+        assert!((pitch(&up[48000..]) / 660.0 - 1.0).abs() < 0.03, "{}", pitch(&up[48000..]));
+        let down = run(EffectKind::SlowDown, &[(0, 0.5)], sine(440.0), 2 * 48000);
+        assert!((pitch(&down[48000..]) / 220.0 - 1.0).abs() < 0.03, "{}", pitch(&down[48000..]));
+        // About as loud as it went in.
+        assert!(peak(&up[48000..]) > 0.3 && peak(&up[48000..]) < 0.75, "{}", peak(&up[48000..]));
+        assert!(peak(&down[48000..]) > 0.3 && peak(&down[48000..]) < 0.75, "{}", peak(&down[48000..]));
+    }
+
+    #[test]
+    fn at_the_same_speed_or_dry_the_sound_is_untouched() {
+        let input: Vec<f32> = (0..4800).map(sine(440.0)).collect();
+        assert_eq!(run(EffectKind::SpeedUp, &[(0, 1.0)], sine(440.0), 4800), input);
+        let dry = run(EffectKind::SlowDown, &[(1, 0.0)], sine(440.0), 4800);
+        assert!(dry.iter().zip(&input).all(|(a, b)| (a - b).abs() < 1e-6));
     }
 }

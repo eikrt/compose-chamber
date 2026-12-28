@@ -42,3 +42,26 @@ pub fn write(
     }
     w.finalize().with_context(ctx)
 }
+
+/// Interleaved samples read from a WAV file.
+pub struct Wav {
+    pub samples: Vec<f32>,
+    pub channels: u16,
+    pub sample_rate: u32,
+}
+
+/// Read a WAV file of any PCM or float format as samples between -1 and 1.
+pub fn read(path: &Path) -> Result<Wav> {
+    let ctx = || format!("reading {}", path.display());
+    let mut r = hound::WavReader::open(path).with_context(ctx)?;
+    let spec = r.spec();
+    let samples: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => r.samples::<f32>().collect::<std::result::Result<_, _>>().with_context(ctx)?,
+        hound::SampleFormat::Int => {
+            let scale = 1.0 / (1u64 << (spec.bits_per_sample.clamp(1, 32) - 1)) as f32;
+            r.samples::<i32>().map(|s| s.map(|s| s as f32 * scale)).collect::<std::result::Result<_, _>>().with_context(ctx)?
+        }
+    };
+    anyhow::ensure!(spec.channels > 0 && spec.sample_rate > 0, "{}: not a usable WAV file", path.display());
+    Ok(Wav { samples, channels: spec.channels, sample_rate: spec.sample_rate })
+}

@@ -1,6 +1,7 @@
 //! Track view: every track as a lane on a timeline, with its segments as blocks to
 //! move, stretch, split, join and copy.
 
+use crate::clips::Waves;
 use crate::doc::Doc;
 use crate::pianoroll::{PianoRoll, RollEvent, snap_tick};
 use cc_score::{Command, Composition, Id, Note, Segment, Tick};
@@ -13,11 +14,11 @@ const BAND_H: f32 = 22.0;
 const LANE_H: f32 = 64.0;
 const EDGE: f32 = 7.0;
 /// Thickness of the scroll bars along the bottom and the right.
-const BAR_W: f32 = 14.0;
+pub(crate) const BAR_W: f32 = 14.0;
 
 /// A scroll bar: a thumb as long as the part in view, dragged to move the view. A
 /// press beside the thumb brings it under the pointer first.
-fn scroll_bar(ui: &Ui, painter: &egui::Painter, id: egui::Id, track: Rect, across: bool, view: f32, room: f32, scroll: &mut f32) {
+pub(crate) fn scroll_bar(ui: &Ui, painter: &egui::Painter, id: egui::Id, track: Rect, across: bool, view: f32, room: f32, scroll: &mut f32) {
     let axis = if across { 0 } else { 1 };
     let response = ui.interact(track, id, Sense::click_and_drag());
     let long = track.size()[axis];
@@ -90,12 +91,14 @@ pub struct Arrange {
     menu: Option<Id>,
     /// The pass of that segment the menu was opened on.
     menu_pass: u32,
+    /// The segment being copy-stretched: its passes follow the pointer until a click.
+    stretch: Option<Id>,
     pub geom: Option<Geom>,
 }
 
 impl Default for Arrange {
     fn default() -> Self {
-        Arrange { px_per_tick: 0.03, scroll: Vec2::ZERO, drag: None, menu: None, menu_pass: 0, geom: None }
+        Arrange { px_per_tick: 0.03, scroll: Vec2::ZERO, drag: None, menu: None, menu_pass: 0, stretch: None, geom: None }
     }
 }
 
@@ -178,6 +181,7 @@ pub fn unlink_pass(doc: &mut Doc, segment: Id, pass: u32) -> Option<Id> {
     let at = |pass: u32| seg.start + pass as Tick * seg.len;
     let fresh = || seg.notes().iter().map(|n| Note { id: Id::NEW, ..*n }).collect::<Vec<Note>>();
     let mut tail = Segment::new(seg.name.clone(), at(pass + 1), seg.len);
+    tail.audio = seg.audio.clone();
     tail.repeats = seg.repeats.saturating_sub(pass + 1);
     tail.free = seg.free;
     let mut commands = Vec::new();
@@ -200,6 +204,7 @@ pub fn unlink_pass(doc: &mut Doc, segment: Id, pass: u32) -> Option<Id> {
         }
         commands.push(Command::SetSegment { segment, name: None, len: None, repeats: Some(pass - 1) });
         let mut own = Segment::new(seg.name.clone(), at(pass), seg.len).with_notes(fresh());
+        own.audio = seg.audio.clone();
         own.free = true;
         commands.push(Command::AddSegment { track, segment: own });
         // Joining the link gives the rest the segment's notes.
@@ -218,7 +223,7 @@ pub fn relink(doc: &mut Doc, segment: Id) -> bool {
     let comp = doc.comp();
     let Some((track, _)) = comp.locate_segment(segment) else { return false };
     let Some(seg) = comp.segment(segment) else { return false };
-    let alike = |s: &&std::sync::Arc<Segment>| s.id != segment && !s.free && s.name.trim().eq_ignore_ascii_case(seg.name.trim());
+    let alike = |s: &&std::sync::Arc<Segment>| s.id != segment && !s.free && crate::form::same_labels(&s.name, &seg.name);
     let others = comp.tracks()[track].segments();
     let other = others.iter().filter(alike).find(|s| s.link.is_some()).or_else(|| others.iter().find(alike));
     let mut commands = vec![Command::SetFree { segment, free: false }];
@@ -238,6 +243,37 @@ pub fn set_label(doc: &mut Doc, segment: Id, label: &str) -> bool {
     crate::form::apply_placed(doc, Some(Command::SetSegment { segment, name: Some(label.to_string()), len: None, repeats: None }))
 }
 
+/// Whether a segment has a label among its labels.
+pub fn has_label(comp: &Composition, segment: Id, label: &str) -> bool {
+    comp.segment(segment).is_some_and(|s| crate::form::labelled(&s.name, label))
+}
+
+/// Add a label to those a segment has, or take it away if it is one of them. Words of
+/// its name that are no labels to pick (see [`label_choices`]) make way for an added one.
+pub fn toggle_label(doc: &mut Doc, segment: Id, label: &str) -> bool {
+    use crate::form::{labels, same};
+    let Some(seg) = doc.comp().segment(segment) else { return false };
+    let mut kept: Vec<&str> = labels(&seg.name).filter(|l| !same(l, label)).collect();
+    if !has_label(doc.comp(), segment, label) {
+        let choices = label_choices(doc.comp());
+        kept.retain(|l| choices.iter().any(|c| same(c, l)));
+        kept.push(label);
+    }
+    let name = kept.join(" ");
+    set_label(doc, segment, &name)
+}
+
+/// A menu of the labels to pick, each ticked if the segment has it. It stays open, to
+/// tick several.
+pub fn label_menu(ui: &mut Ui, doc: &mut Doc, segment: Id) {
+    for name in label_choices(doc.comp()) {
+        let mut on = has_label(doc.comp(), segment, &name);
+        if ui.checkbox(&mut on, &name).changed() {
+            toggle_label(doc, segment, &name);
+        }
+    }
+}
+
 /// Cut the segment in two at the play cursor.
 pub fn split(doc: &mut Doc, segment: Id, cursor: Tick) -> bool {
     doc.apply(Command::SplitSegment { segment, at: cursor })
@@ -251,6 +287,7 @@ pub fn duplicate(doc: &mut Doc, segment: Id) -> Option<Id> {
     let notes: Vec<Note> = seg.notes().iter().map(|n| Note { id: Id::NEW, ..*n }).collect();
     let mut copy = Segment::new(seg.name.clone(), seg.end(), seg.len).with_notes(notes);
     copy.repeats = seg.repeats;
+    copy.audio = seg.audio.clone();
     let id = comp.next_id();
     let track = comp.tracks()[track].id;
     let cmd = Command::AddSegment { track, segment: copy };
@@ -268,9 +305,16 @@ pub fn join_next(doc: &mut Doc, segment: Id) -> bool {
 }
 
 impl Arrange {
+    /// Start a copy stretch: from now the segment repeats as far as the pointer is,
+    /// in whole passes, until a click settles it or Escape gives it up.
+    pub fn copy_stretch(&mut self, doc: &mut Doc, segment: Id) {
+        doc.begin_gesture();
+        self.stretch = Some(segment);
+    }
+
     /// Show the lanes. `cursor` is the play position in ticks. Returns a segment that
     /// was double-clicked, to be opened in an editor.
-    pub fn ui(&mut self, ui: &mut Ui, doc: &mut Doc, roll: &mut PianoRoll, cursor: f64, playing: bool, out: &mut Vec<RollEvent>) -> Option<Id> {
+    pub fn ui(&mut self, ui: &mut Ui, doc: &mut Doc, roll: &mut PianoRoll, waves: &Waves, cursor: f64, playing: bool, out: &mut Vec<RollEvent>) -> Option<Id> {
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         // The lanes, with a scroll bar under them and one to their right.
         let rect = Rect::from_min_max(response.rect.min, (response.rect.max - Vec2::splat(BAR_W)).max(response.rect.min));
@@ -381,6 +425,31 @@ impl Arrange {
                     let span = (hi.saturating_sub(lo)).max(11) as f32;
                     let inner = block.shrink2(vec2(0.0, 15.0)).translate(vec2(0.0, 6.0));
                     let ink = if pass > 0 { Color32::from_black_alpha(70) } else { Color32::from_black_alpha(150) };
+                    if let Some(clip) = &seg.audio {
+                        // The sound's outline, a column a pixel.
+                        let clipped = lane_painter.with_clip_rect(block.intersect(lanes));
+                        let tempo = comp.tempo();
+                        let from = tempo.tick_to_secs(seg.start + pass * seg.len) - clip.offset;
+                        let secs = |x: f32| tempo.tick_to_secs(g.tick(x)) - from;
+                        match waves.get(&clip.file) {
+                            Some(wave) => {
+                                let mid = inner.center().y;
+                                let mut x = block.left().max(lanes.left()).floor();
+                                let mut t = secs(x);
+                                while x < block.right().min(lanes.right()) {
+                                    let next = secs(x + 1.0);
+                                    if let Some(peak) = wave.peak(t, next) {
+                                        let half = (peak.min(1.0) * inner.height() / 2.0).max(0.5);
+                                        clipped.vline(x + 0.5, mid - half..=mid + half, Stroke::new(1.0, ink));
+                                    }
+                                    (x, t) = (x + 1.0, next);
+                                }
+                            }
+                            None => {
+                                clipped.text(inner.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, format!("{} is missing", clip.file), FontId::proportional(12.0), ink);
+                            }
+                        }
+                    }
                     for n in notes.iter().take(4000).filter(|n| n.start < seg.len) {
                         let y = inner.bottom() - (n.pitch.saturating_sub(lo)) as f32 / span * inner.height();
                         let x0 = g.x(seg.start + pass * seg.len + n.start);
@@ -398,10 +467,17 @@ impl Arrange {
                     if pass == 0 && !seg.name.is_empty() {
                         // The label, on a tag in the colour its name has in the form.
                         let clipped = lane_painter.with_clip_rect(block.intersect(lanes));
-                        let text = clipped.layout_no_wrap(seg.name.clone(), FontId::proportional(12.0), Color32::from_gray(15));
-                        let tag = Rect::from_min_size(block.left_top() + vec2(3.0, 2.0), text.size() + vec2(8.0, 2.0));
-                        clipped.rect_filled(tag, 3.0, section_color(&seg.name));
-                        clipped.galley(tag.min + vec2(4.0, 1.0), text, Color32::from_gray(15));
+                        // A name that is a section's as a whole is one label; otherwise each word is.
+                        let whole = comp.sections().iter().any(|s| crate::form::same(&s.name, &seg.name));
+                        let words: Vec<&str> = if whole { vec![seg.name.trim()] } else { crate::form::labels(&seg.name).collect() };
+                        let mut at = block.left_top() + vec2(3.0, 2.0);
+                        for word in words {
+                            let text = clipped.layout_no_wrap(word.to_string(), FontId::proportional(12.0), Color32::from_gray(15));
+                            let tag = Rect::from_min_size(at, text.size() + vec2(8.0, 2.0));
+                            clipped.rect_filled(tag, 3.0, section_color(word));
+                            clipped.galley(tag.min + vec2(4.0, 1.0), text, Color32::from_gray(15));
+                            at.x = tag.right() + 2.0;
+                        }
                     }
                 }
             }
@@ -445,6 +521,32 @@ impl Arrange {
         let fine = fine.then_some(if roll.snap > 1 { roll.snap } else { 1 });
         if let Some((_, edge)) = pointer.filter(|_| response.hovered() && self.drag.is_none()).and_then(hit) {
             ui.ctx().set_cursor_icon(if edge { CursorIcon::ResizeHorizontal } else { CursorIcon::Grab });
+        }
+
+        // A copy stretch has the pointer until it is settled.
+        let mut pressed = pressed;
+        if let Some(id) = self.stretch {
+            let (cancel, hover) = ui.input(|i| (i.key_pressed(egui::Key::Escape) || i.pointer.secondary_pressed(), i.pointer.hover_pos()));
+            match doc.base().segment(id).cloned() {
+                Some(seg) if !cancel => {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    if let Some(p) = hover {
+                        let passes = ((g.tick(p.x) - seg.start) as f64 / seg.len as f64).round().clamp(1.0, 10_000.0) as u32;
+                        if doc.comp().segment(id).is_some_and(|now| now.repeats != passes - 1) {
+                            doc.gesture(&Command::SetSegment { segment: id, name: None, len: None, repeats: Some(passes - 1) });
+                        }
+                    }
+                    if pressed {
+                        doc.end_gesture();
+                        self.stretch = None;
+                        pressed = false;
+                    }
+                }
+                _ => {
+                    doc.cancel_gesture();
+                    self.stretch = None;
+                }
+            }
         }
 
         if pressed && response.hovered() {
@@ -572,15 +674,13 @@ impl Arrange {
                 if is_free(&comp, id) && ui.button("Relink").on_hover_text("Let the form place this segment again; it takes the music of the others with its label").clicked() {
                     relink(doc, id);
                 }
-                ui.menu_button("Label as", |ui| {
-                    for name in label_choices(&comp) {
-                        if ui.button(&name).clicked() {
-                            set_label(doc, id, &name);
-                        }
-                    }
-                });
+                let stay = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                egui::containers::menu::SubMenuButton::new("Label as").config(stay).ui(ui, |ui| label_menu(ui, doc, id));
                 if ui.button("Split at cursor").clicked() {
                     split(doc, id, cursor as Tick);
+                }
+                if ui.button("Copy stretch").on_hover_text("Loop it: pull its end as far as it should repeat, then click. Escape gives it up").clicked() {
+                    self.copy_stretch(doc, id);
                 }
                 if ui.button("Duplicate").clicked() {
                     if let Some(copy) = duplicate(doc, id) {
@@ -658,7 +758,7 @@ mod tests {
             let (view, roll, doc, out, opened) = (&mut self.view, &mut self.roll, &mut self.doc, &mut self.out, &mut self.opened);
             let mut output = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::no_frame().show(ui, |ui| {
-                    if let Some(id) = view.ui(ui, doc, roll, 0.0, false, out) {
+                    if let Some(id) = view.ui(ui, doc, roll, &Waves::default(), 0.0, false, out) {
                         *opened = Some(id);
                     }
                 });
@@ -723,6 +823,31 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_stretch_repeats_the_segment_as_far_as_the_pointer() {
+        let mut rig = Rig::new();
+        let id = rig.doc.comp().tracks()[0].segments()[0].id;
+        rig.view.copy_stretch(&mut rig.doc, id);
+        // The pointer a little short of bar 9: four passes of two bars.
+        let p = rig.at(0, 8 * BAR - 200);
+        rig.frame(vec![Event::PointerMoved(rig.at(0, 5 * BAR))]);
+        rig.frame(vec![Event::PointerMoved(p)]);
+        assert_eq!(rig.doc.comp().segment(id).unwrap().repeats, 3);
+        // A click settles it and does nothing else; the length is as it was.
+        rig.drag(p, p);
+        rig.frame(vec![Event::PointerMoved(rig.at(0, 2 * BAR))]);
+        assert_eq!(rig.doc.comp().segment(id).unwrap().repeats, 3);
+        assert_eq!(rig.segments(), [(0, 0, 2 * BAR)]);
+        assert_eq!(rig.undo_steps(), 1);
+        // Escape puts it back as it was.
+        rig.view.copy_stretch(&mut rig.doc, id);
+        rig.frame(vec![Event::PointerMoved(rig.at(0, 12 * BAR))]);
+        assert_eq!(rig.doc.comp().segment(id).unwrap().repeats, 5);
+        rig.frame(vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert_eq!(rig.doc.comp().segment(id).unwrap().repeats, 3);
+        assert_eq!(rig.undo_steps(), 1);
+    }
+
+    #[test]
     fn double_click_in_a_section_makes_a_segment_that_fills_it() {
         let mut rig = Rig::new();
         let form = vec![cc_score::Section::new("Intro", 2), cc_score::Section::new("A", 6)];
@@ -764,6 +889,16 @@ mod tests {
         assert_eq!(label_choices(rig.doc.comp()), ["Verse", "Chorus"]);
         let id = rig.doc.comp().tracks()[0].segments()[0].id;
         assert!(set_label(&mut rig.doc, id, "Chorus"));
+        assert_eq!(rig.doc.comp().segment(id).unwrap().name, "Chorus");
+        // Another label is added to the first, and taken away again.
+        assert!(toggle_label(&mut rig.doc, id, "Verse"));
+        assert_eq!(rig.doc.comp().segment(id).unwrap().name, "Chorus Verse");
+        assert!(has_label(rig.doc.comp(), id, "verse") && has_label(rig.doc.comp(), id, "Chorus"));
+        assert!(toggle_label(&mut rig.doc, id, "chorus"));
+        assert_eq!(rig.doc.comp().segment(id).unwrap().name, "Verse");
+        // A name that is no label makes way for one.
+        assert!(set_label(&mut rig.doc, id, "take 3"));
+        assert!(toggle_label(&mut rig.doc, id, "Chorus"));
         assert_eq!(rig.doc.comp().segment(id).unwrap().name, "Chorus");
     }
 

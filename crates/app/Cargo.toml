@@ -9,6 +9,7 @@ anyhow = "1.0.105"
 assert_no_alloc = "1.1.2"
 cc-engrave = { version = "0.1.0", path = "../engrave" }
 cc-engine = { version = "0.1.0", path = "../engine" }
+cc-plugins = { version = "0.1.0", path = "../plugins" }
 cc-io = { version = "0.1.0", path = "../io" }
 cc-score = { version = "0.1.0", path = "../score" }
 eframe = "0.36"

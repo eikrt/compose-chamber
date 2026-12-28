@@ -189,7 +189,7 @@ pub fn export(comp: &Composition) -> Result<Vec<u8>> {
     for (track, name) in comp.tracks().iter().zip(&names) {
         let (bank, program) = match &track.instrument {
             Instrument::SoundFont { bank, program, .. } => (*bank, *program),
-            Instrument::None => (0, 0),
+            Instrument::None | Instrument::Audio | Instrument::Plugin(_) => (0, 0),
         };
         let channel = if bank == 128 {
             DRUM_CHANNEL
@@ -234,10 +234,14 @@ pub fn export(comp: &Composition) -> Result<Vec<u8>> {
                     if n.start < 0 || n.start >= seg.len || base + n.start < 0 {
                         continue;
                     }
-                    let on = base + n.start;
-                    let off = (base + n.end().min(seg.len)).max(on + 1);
-                    evs.push((on, true, n.pitch, n.vel));
-                    evs.push((off, false, n.pitch, 0));
+                    // Swing is written out: a file has no other way to carry it.
+                    let on = track.swing.at(comp.meter(), base + n.start);
+                    let off = track.swing.at(comp.meter(), base + n.end().min(seg.len)).max(on + 1);
+                    // A tuned drum is written as the drum it is a copy of: MIDI has
+                    // no word for its pitch.
+                    let (key, _) = track.sound_of(n.pitch);
+                    evs.push((on, true, key, n.vel));
+                    evs.push((off, false, key, 0));
                 }
             }
         }

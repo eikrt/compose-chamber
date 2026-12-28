@@ -78,7 +78,7 @@ fn project_directory_round_trips() {
 fn project_rejects_other_files() {
     assert!(project::from_json("{}").is_err());
     assert!(project::from_json(r#"{"format":"other","version":1}"#).is_err());
-    let newer = project::to_json(&sample()).unwrap().replace("\"version\":1", "\"version\":99");
+    let newer = project::to_json(&sample()).unwrap().replace(&format!("\"version\":{}", project::FORMAT_VERSION), "\"version\":99");
     let err = project::from_json(&newer).unwrap_err().to_string();
     assert!(err.contains("newer"), "{err}");
 }
@@ -125,4 +125,57 @@ fn midi_import_scales_resolution_and_splits_channels() {
     assert_eq!(s[1].1, Instrument::drums());
     assert_eq!(s[1].2, vec![(0, 480, 36, 64)]);
     assert_eq!(c.tracks()[0].segments()[0].len, 3840);
+}
+
+#[test]
+fn plugins_and_their_states_round_trip() {
+    let synth = PluginRef { uid: "0123456789ABCDEF0123456789ABCDEF".into(), name: "Synth".into(), path: Some("/plugins/Synth.vst3".into()) };
+    let fx = PluginRef { uid: "F".repeat(32), name: "Squash".into(), path: None };
+    let mut comp = Composition::default();
+    for cmd in [
+        Command::AddTrack { track: Track::new("Lead", Instrument::Plugin(synth.clone())), index: None },
+        Command::AddEffect { track: Id(1), effect: Effect::new(EffectKind::Delay), index: None },
+        Command::AddEffect { track: Id(1), effect: Effect::plugin(fx.clone()), index: None },
+    ] {
+        comp = cmd.apply(&comp).unwrap();
+    }
+    let track = &comp.tracks()[0];
+    assert_eq!(track.instrument, Instrument::Plugin(synth));
+    assert_eq!(track.effects()[1].name(), "Squash");
+    assert_eq!(track.effects()[1].plugin.as_ref(), Some(&fx));
+
+    let back = project::from_json(&project::to_json(&comp).unwrap()).unwrap();
+    assert_eq!(back, comp);
+
+    // States are files named after the place of the plugin; ones no longer asked
+    // for are removed, and other files in the folder are left alone.
+    let dir = std::env::temp_dir().join(format!("cc-plugin-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(project::load_plugin_states(&dir).is_empty());
+    project::save_plugin_states(&dir, &[]).unwrap();
+    assert!(!dir.exists(), "no folder for a project without plugins");
+    project::save_plugin_states(&dir, &[(Id(1), vec![1, 2, 3]), (Id(3), Vec::new())]).unwrap();
+    std::fs::write(dir.join(project::PLUGIN_STATE_DIR).join("notes.txt"), "mine").unwrap();
+    let states = project::load_plugin_states(&dir);
+    assert_eq!(states.len(), 2);
+    assert_eq!(states[&Id(1)], [1, 2, 3]);
+    project::save_plugin_states(&dir, &[(Id(3), vec![9])]).unwrap();
+    let states = project::load_plugin_states(&dir);
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[&Id(3)], [9]);
+    assert!(dir.join(project::PLUGIN_STATE_DIR).join("notes.txt").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn projects_from_before_plugins_still_open() {
+    let json = r#"{"format":"compose-chamber","version":1,"composition":{"tracks":[{"id":1,"name":"Piano",
+        "instrument":{"kind":"sound-font","path":null,"bank":0,"program":0},"gain":1.0,"pan":0.0,"mute":false,"solo":false,
+        "effects":[{"id":2,"kind":"reverb","bypass":false,"params":[0.6,0.5,0.25]}],"segments":[]}],
+        "tempo":TEMPO,"meter":METER,"next_id":3}}"#;
+    let now = serde_json::to_value(Composition::default()).unwrap();
+    let json = json.replace("TEMPO", &now["tempo"].to_string()).replace("METER", &now["meter"].to_string());
+    let comp = project::from_json(&json).unwrap();
+    assert_eq!(comp.tracks()[0].effects()[0].plugin, None);
+    assert_eq!(comp.tracks()[0].instrument, Instrument::general_midi(0));
 }

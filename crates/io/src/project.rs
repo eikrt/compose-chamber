@@ -1,12 +1,21 @@
-//! Project directory: `project.json`, plus `audio/` and `plugin-state/` later.
+//! Project directory: `project.json`, with recorded sound in `audio/` and what the
+//! plugins want kept in `plugin-state/` beside it.
 
 use anyhow::{Context, Result, bail};
-use cc_score::Composition;
+use cc_score::{Composition, Id};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
-pub const FORMAT_VERSION: u32 = 1;
+/// 2: plugins as instruments and effects.
+pub const FORMAT_VERSION: u32 = 2;
 pub const PROJECT_FILE: &str = "project.json";
+/// Folder in the project directory holding recorded and imported sound.
+pub const AUDIO_DIR: &str = "audio";
+/// Folder in the project directory holding the saved state of each plugin, in a file
+/// named after the id of the track or effect the plugin is.
+pub const PLUGIN_STATE_DIR: &str = "plugin-state";
+const STATE_EXT: &str = "bin";
 
 #[derive(Serialize)]
 struct FileRef<'a> {
@@ -68,4 +77,41 @@ pub fn load(path: &Path) -> Result<Composition> {
     let json =
         std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
     from_json(&json).with_context(|| format!("loading {}", file.display()))
+}
+
+/// Write the states of a project's plugins, and remove those of plugins that are no
+/// longer in it.
+pub fn save_plugin_states(dir: &Path, states: &[(Id, Vec<u8>)]) -> Result<()> {
+    let folder = dir.join(PLUGIN_STATE_DIR);
+    if states.is_empty() && !folder.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+    for (id, state) in states {
+        let path = folder.join(format!("{}.{STATE_EXT}", id.0));
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, state).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+    }
+    for path in std::fs::read_dir(&folder).with_context(|| format!("reading {}", folder.display()))?.flatten().map(|e| e.path()) {
+        if state_id(&path).is_some_and(|id| !states.iter().any(|(kept, _)| *kept == id)) {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The id a state file is for, if it is one.
+fn state_id(path: &Path) -> Option<Id> {
+    if path.extension()? != STATE_EXT {
+        return None;
+    }
+    path.file_stem()?.to_str()?.parse().ok().map(Id)
+}
+
+/// Read the states of a project's plugins. A plugin whose state is missing or
+/// unreadable starts as new.
+pub fn load_plugin_states(dir: &Path) -> HashMap<Id, Vec<u8>> {
+    let Ok(entries) = std::fs::read_dir(dir.join(PLUGIN_STATE_DIR)) else { return HashMap::new() };
+    entries.flatten().map(|e| e.path()).filter_map(|path| Some((state_id(&path)?, std::fs::read(&path).ok()?))).collect()
 }

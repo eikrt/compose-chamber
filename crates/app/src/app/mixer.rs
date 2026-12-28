@@ -2,11 +2,15 @@
 //! strip, and the settings of the selected effect.
 
 use super::App;
-use cc_score::{Command, Effect, EffectKind, Id, Track};
+use crate::plugins;
+use cc_plugins::Param;
+use cc_score::{Command, Effect, EffectKind, Id, Instrument, Track};
 use eframe::egui::{self, Color32, RichText, Sense, Ui, vec2};
 
 const STRIP_W: f32 = 104.0;
 const FADER_H: f32 = 110.0;
+/// Width of the settings of a plugin.
+const PLUGIN_W: f32 = 380.0;
 
 fn db_text(gain: f32) -> String {
     if gain <= 0.0005 { "-inf dB".to_string() } else { format!("{:+.1} dB", 20.0 * gain.log10()) }
@@ -32,10 +36,16 @@ fn mix(track: Id, gain: Option<f32>, pan: Option<f32>, mute: Option<bool>, solo:
 impl App {
     pub(super) fn mixer(&mut self, ui: &mut Ui) {
         let comp = self.doc.comp().clone();
-        egui::ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
+        // What a strip always shows: name, + Effect, pan, fader and level. The chain
+        // gets the rest and scrolls, so a long one cannot push the strip out of the
+        // panel: a panel whose contents are taller than it is gets misplaced.
+        let spacing = ui.spacing();
+        let fixed = 3.0 * spacing.interact_size.y + FADER_H + 6.0 * spacing.item_spacing.y + 28.0;
+        let chain_h = (ui.available_height() - fixed).max(spacing.interact_size.y);
+        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 for (index, track) in comp.tracks().iter().enumerate() {
-                    ui.push_id(track.id, |ui| self.strip(ui, index, track));
+                    ui.push_id(track.id, |ui| self.strip(ui, index, track, chain_h));
                     ui.separator();
                 }
                 self.master_strip(ui, comp.master());
@@ -45,21 +55,30 @@ impl App {
         });
     }
 
-    fn strip(&mut self, ui: &mut Ui, index: usize, track: &Track) {
+    fn strip(&mut self, ui: &mut Ui, index: usize, track: &Track, chain_h: f32) {
         ui.allocate_ui(vec2(STRIP_W, ui.available_height()), |ui| {
             ui.vertical(|ui| {
                 ui.set_width(STRIP_W);
                 ui.add(egui::Label::new(RichText::new(&track.name).strong()).truncate());
 
                 // The chain, top to bottom in the order the sound passes through.
-                for effect in track.effects() {
-                    let selected = self.effect == Some((track.id, effect.id));
-                    let name = RichText::new(effect.kind.name());
-                    let name = if effect.bypass { name.weak().strikethrough() } else { name };
-                    if ui.selectable_label(selected, name).on_hover_text("Show this effect's settings").clicked() {
-                        self.effect = (!selected).then_some((track.id, effect.id));
+                egui::ScrollArea::vertical().id_salt("chain").max_height(chain_h).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Instrument::Plugin(plugin) = &track.instrument {
+                        let selected = self.effect == Some((track.id, track.id));
+                        if ui.selectable_label(selected, RichText::new(&plugin.name).italics()).on_hover_text("Show the instrument's settings").clicked() {
+                            self.effect = (!selected).then_some((track.id, track.id));
+                        }
                     }
-                }
+                    for effect in track.effects() {
+                        let selected = self.effect == Some((track.id, effect.id));
+                        let name = RichText::new(effect.name());
+                        let name = if effect.bypass { name.weak().strikethrough() } else { name };
+                        if ui.selectable_label(selected, name).on_hover_text("Show this effect's settings").clicked() {
+                            self.effect = (!selected).then_some((track.id, effect.id));
+                        }
+                    }
+                });
                 ui.menu_button("+ Effect", |ui| {
                     for kind in EffectKind::ALL {
                         if ui.button(kind.name()).clicked() {
@@ -69,6 +88,15 @@ impl App {
                             }
                         }
                     }
+                    ui.separator();
+                    ui.menu_button("Plugin", |ui| {
+                        if let Some(plugin) = plugins::menu(ui, self.audio.catalog(), false, None) {
+                            let id = self.doc.comp().next_id();
+                            if self.doc.apply(Command::AddEffect { track: track.id, effect: Effect::plugin(plugin), index: None }) {
+                                self.effect = Some((track.id, id));
+                            }
+                        }
+                    });
                 });
 
                 let mut pan = track.pan;
@@ -121,6 +149,24 @@ impl App {
     /// Settings of the effect picked in a strip.
     fn effect_editor(&mut self, ui: &mut Ui) {
         let comp = self.doc.comp().clone();
+        if let Some((track, plugin)) = self.effect.filter(|(track, slot)| track == slot).and_then(|(id, _)| {
+            let track = comp.track(id)?;
+            match &track.instrument {
+                Instrument::Plugin(plugin) => Some((track, plugin)),
+                _ => None,
+            }
+        }) {
+            ui.vertical(|ui| {
+                ui.set_width(PLUGIN_W);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&plugin.name).strong());
+                    ui.label(RichText::new(format!("plays {}", track.name)).weak());
+                    self.editor_button(ui, track.id, &format!("{} · {}", plugin.name, track.name));
+                });
+                self.plugin_params(ui, track.id);
+            });
+            return;
+        }
         let found = self.effect.and_then(|(track, effect)| {
             let track = comp.track(track)?;
             let index = track.effects().iter().position(|e| e.id == effect)?;
@@ -137,9 +183,9 @@ impl App {
         let effect = &track.effects()[index];
         let (track_id, id) = (track.id, effect.id);
         ui.vertical(|ui| {
-            ui.set_width(300.0);
+            ui.set_width(if effect.plugin.is_some() { PLUGIN_W } else { 300.0 });
             ui.horizontal(|ui| {
-                ui.label(RichText::new(effect.kind.name()).strong());
+                ui.label(RichText::new(effect.name()).strong());
                 ui.label(RichText::new(format!("on {}", track.name)).weak());
             });
             ui.horizontal(|ui| {
@@ -158,6 +204,9 @@ impl App {
                     self.doc.apply(Command::RemoveEffect { track: track_id, effect: id });
                     self.effect = None;
                 }
+                if effect.plugin.is_some() {
+                    self.editor_button(ui, id, &format!("{} · {}", effect.name(), track.name));
+                }
             });
             ui.spacing_mut().slider_width = 170.0;
             for (i, spec) in effect.kind.params().iter().enumerate() {
@@ -169,6 +218,63 @@ impl App {
                 } else {
                     self.gesture_edit(&r, Command::SetEffect { track: track_id, effect: id, bypass: None, param: Some((i, value)) });
                 }
+            }
+            if effect.plugin.is_some() {
+                self.plugin_params(ui, id);
+            }
+        });
+    }
+
+    /// Opens and closes the plugin's own window.
+    fn editor_button(&mut self, ui: &mut Ui, slot: Id, title: &str) {
+        let mut open = self.audio.editor_open(slot);
+        if ui.toggle_value(&mut open, "Window").on_hover_text("The plugin's own window").changed() {
+            if !open {
+                self.audio.close_editor(slot);
+            } else if let Err(e) = self.audio.open_editor(slot, title) {
+                self.status = format!("{title}: {e:#}");
+            }
+        }
+    }
+
+    /// The settings of the plugin at a place in the piece, as the plugin lists them.
+    /// They are the plugin's to keep: changes go straight to it and are saved with
+    /// the project, but are not steps that can be undone.
+    fn plugin_params(&mut self, ui: &mut Ui, slot: Id) {
+        let Some(plugin) = self.audio.plugin(slot) else {
+            ui.label(RichText::new("The plugin is not running.").weak());
+            return;
+        };
+        if plugin.params().is_empty() {
+            ui.label(RichText::new("The plugin has no settings to show.").weak());
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Find").weak());
+            ui.add(egui::TextEdit::singleline(&mut self.param_filter).desired_width(150.0));
+        });
+        let needle = self.param_filter.trim().to_lowercase();
+        let shown: Vec<&Param> = plugin.params().iter().filter(|p| needle.is_empty() || p.name.to_lowercase().contains(&needle)).collect();
+        let row = ui.spacing().interact_size.y;
+        ui.spacing_mut().slider_width = 110.0;
+        egui::ScrollArea::vertical().id_salt(("plugin-params", slot)).auto_shrink(false).show_rows(ui, row, shown.len(), |ui, rows| {
+            for param in &shown[rows] {
+                ui.horizontal(|ui| {
+                    let mut value = plugin.param(param.id);
+                    let mut slider = egui::Slider::new(&mut value, 0.0..=1.0).show_value(false);
+                    if param.steps > 0 {
+                        slider = slider.step_by(1.0 / param.steps as f64);
+                    }
+                    let r = ui.add(slider).on_hover_text("Double-click for the plugin's own value");
+                    if r.double_clicked() {
+                        plugin.set_param(param.id, param.default);
+                    } else if r.changed() {
+                        plugin.set_param(param.id, value);
+                    }
+                    let text = format!("{} {}", plugin.param_text(param.id, value), param.units);
+                    ui.add_sized([70.0, row], egui::Label::new(RichText::new(text.trim()).weak()).truncate());
+                    ui.add(egui::Label::new(&param.name).truncate());
+                });
             }
         });
     }

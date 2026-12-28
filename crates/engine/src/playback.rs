@@ -1,4 +1,7 @@
-use cc_score::{Composition, Tick};
+use crate::clips::{AudioData, AudioPool};
+use crate::processor::Transport;
+use cc_score::{Composition, PPQ, Tick};
+use std::sync::Arc;
 
 /// One scheduled MIDI message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,12 +13,42 @@ pub struct PlayEvent {
     pub msg: [u8; 3],
 }
 
+/// A stretch of recorded sound on a track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayClip {
+    /// Index into the graph's tracks.
+    pub track: u16,
+    /// Frames of the composition between which it sounds.
+    pub start: u64,
+    pub end: u64,
+    /// Frame of `audio` heard at `start`.
+    pub offset: u64,
+    /// At the engine's sample rate.
+    pub audio: Arc<AudioData>,
+}
+
 /// A metronome beat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Click {
     pub frame: u64,
     /// First beat of a bar.
     pub accent: bool,
+}
+
+/// A tempo taking hold: from `frame`, which is `beat` quarter notes in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TempoPoint {
+    pub frame: u64,
+    pub beat: f64,
+    pub bpm: f64,
+}
+
+/// A time signature taking hold at a bar line, `beat` quarter notes in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeterPoint {
+    pub beat: f64,
+    pub num: u8,
+    pub den: u8,
 }
 
 /// Bars of metronome beats laid out after the end of the piece, for recording past it.
@@ -25,10 +58,16 @@ const CLICK_BARS_AFTER_END: i64 = 64;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Playback {
     pub events: Vec<PlayEvent>,
+    /// Recorded sound, in no particular order.
+    pub clips: Vec<PlayClip>,
     /// Every beat of the metre, running on past the end of the composition.
     pub clicks: Vec<Click>,
     /// Frame at which the composition ends.
     pub length: u64,
+    /// The tempo changes, in order.
+    pub tempo: Vec<TempoPoint>,
+    /// The changes of time signature, in order.
+    pub meter: Vec<MeterPoint>,
 }
 
 pub fn tick_to_frame(comp: &Composition, tick: Tick, sample_rate: u32) -> u64 {
@@ -41,7 +80,8 @@ pub fn frame_to_tick(comp: &Composition, frame: u64, sample_rate: u32) -> f64 {
 
 impl Playback {
     /// Compile a snapshot. Repeats are unrolled, notes are cut at the end of their
-    /// segment, and at equal frames note-offs come before note-ons.
+    /// segment and swung as their track says, and at equal frames note-offs come
+    /// before note-ons.
     pub fn compile(comp: &Composition, sample_rate: u32) -> Playback {
         let mut events = Vec::with_capacity(comp.note_count() * 2);
         for (ti, track) in comp.tracks().iter().enumerate() {
@@ -53,8 +93,9 @@ impl Playback {
                         if n.start < 0 || n.start >= seg.len || base + n.start < 0 {
                             continue;
                         }
-                        let on = tick_to_frame(comp, base + n.start, sample_rate);
-                        let off = tick_to_frame(comp, base + n.end().min(seg.len), sample_rate);
+                        let swung = |tick| track.swing.at(comp.meter(), tick);
+                        let on = tick_to_frame(comp, swung(base + n.start), sample_rate);
+                        let off = tick_to_frame(comp, swung(base + n.end().min(seg.len)), sample_rate);
                         events.push(PlayEvent { frame: on, track: ti, msg: [0x90, n.pitch, n.vel] });
                         events.push(PlayEvent {
                             frame: off.max(on + 1),
@@ -79,9 +120,72 @@ impl Playback {
                 clicks.push(Click { frame, accent: beat == 0 });
             }
         }
-        Playback { events, clicks, length }
+        let beat = |tick: Tick| tick as f64 / PPQ as f64;
+        let tempo = comp
+            .tempo()
+            .points()
+            .iter()
+            .map(|(tick, bpm)| TempoPoint { frame: tick_to_frame(comp, *tick, sample_rate), beat: beat(*tick), bpm: *bpm })
+            .collect();
+        let meter = meter.points().iter().map(|(bar, sig)| MeterPoint { beat: beat(meter.bar_start(*bar)), num: sig.num, den: sig.den }).collect();
+        Playback { events, clips: Vec::new(), clicks, length, tempo, meter }
+    }
+
+    /// Where the music is at a frame.
+    pub fn transport(&self, frame: u64, playing: bool, sample_rate: u32) -> Transport {
+        let mut out = Transport { playing, frame, ..Transport::default() };
+        let at = self.tempo.partition_point(|p| p.frame <= frame);
+        let Some(tempo) = self.tempo.get(at.saturating_sub(1)) else {
+            out.beats = frame as f64 / sample_rate.max(1) as f64 * out.tempo / 60.0;
+            out.bar_beats = (out.beats / 4.0).floor() * 4.0;
+            return out;
+        };
+        out.tempo = tempo.bpm;
+        out.beats = tempo.beat + frame.saturating_sub(tempo.frame) as f64 / sample_rate.max(1) as f64 * tempo.bpm / 60.0;
+        let at = self.meter.partition_point(|p| p.beat <= out.beats);
+        let (start, num, den) = self.meter.get(at.saturating_sub(1)).map_or((0.0, 4, 4), |m| (m.beat, m.num, m.den));
+        let bar = num as f64 * 4.0 / den.max(1) as f64;
+        out.time_sig = (num, den);
+        out.bar_beats = if bar > 0.0 { start + ((out.beats - start) / bar).floor() * bar } else { start };
+        out
+    }
+
+    /// Compile a snapshot together with its recorded sound. Returns the audio files
+    /// the pool does not have; their segments stay silent.
+    pub fn compile_with_audio(comp: &Composition, sample_rate: u32, pool: &mut AudioPool) -> (Playback, Vec<String>) {
+        let mut playback = Playback::compile(comp, sample_rate);
+        let mut missing = Vec::new();
+        for (ti, track) in comp.tracks().iter().enumerate() {
+            let Ok(ti) = u16::try_from(ti) else { break };
+            for seg in track.segments() {
+                let Some(clip) = &seg.audio else { continue };
+                let Some(audio) = pool.at_rate(&clip.file, sample_rate) else {
+                    if !missing.contains(&clip.file) {
+                        missing.push(clip.file.clone());
+                    }
+                    continue;
+                };
+                let offset = (clip.offset.max(0.0) * sample_rate as f64).round() as u64;
+                let frames = (audio.frames() as u64).saturating_sub(offset);
+                for pass in 0..=seg.repeats as Tick {
+                    let base = seg.start + pass * seg.len;
+                    if base + seg.len <= 0 || frames == 0 {
+                        continue;
+                    }
+                    // A pass that begins before the piece does is heard from tick 0 on.
+                    let lead = if base < 0 { tick_to_frame(comp, -base, sample_rate) } else { 0 };
+                    let start = tick_to_frame(comp, base, sample_rate);
+                    let end = tick_to_frame(comp, base + seg.len, sample_rate).min(start + frames.saturating_sub(lead));
+                    if end > start {
+                        playback.clips.push(PlayClip { track: ti, start, end, offset: offset + lead, audio: audio.clone() });
+                    }
+                }
+            }
+        }
+        (playback, missing)
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -120,5 +224,19 @@ mod tests {
         );
         assert_eq!(p.length, 120000);
         assert_eq!(frame_to_tick(&c, 24000, 48000), 960.0);
+    }
+
+    #[test]
+    fn a_swung_track_plays_its_off_beats_late() {
+        let seg = Segment::new("s", 0, 960).with_notes((0..4).map(|i| Note::new(i * 240, 240, 42, 100)).collect());
+        let track = Track::new("t", Instrument::drums()).with_segment(seg);
+        let c = Command::AddTrack { track, index: None }.apply(&Composition::default()).unwrap();
+        let id = c.tracks()[0].id;
+        let c = Command::SetSwing { track: id, swing: Swing { grid: 240, amount: 2.0 / 3.0 } }.apply(&c).unwrap();
+        // 120 bpm, 48 kHz: a sixteenth is 6000 frames, a swung pair 8000 + 4000.
+        let ons: Vec<u64> = Playback::compile(&c, 48000).events.iter().filter(|e| e.msg[0] == 0x90).map(|e| e.frame).collect();
+        assert_eq!(ons, vec![0, 8000, 12000, 20000]);
+        // The notes themselves stay on the grid.
+        assert_eq!(c.tracks()[0].segments()[0].notes()[1].start, 240);
     }
 }

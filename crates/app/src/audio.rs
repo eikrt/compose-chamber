@@ -2,7 +2,8 @@
 
 use cc_engine::live::{self, AudioOutput};
 use cc_engine::{FontCache, Msg, Playback, build_graph, frame_to_tick, take_peak, tick_to_frame};
-use cc_score::{Composition, Id, Instrument, Tick};
+use cc_engine::effects;
+use cc_score::{Composition, Effect, Id, Instrument, Tick};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +20,13 @@ pub struct Audio {
     presets: HashMap<PathBuf, Presets>,
     signature: Option<Vec<(Id, Instrument)>>,
     synced: Option<u64>,
+    /// Effect chains as the engine has them, per track.
+    effects: Vec<Vec<Effect>>,
     meters: Arc<[AtomicU32]>,
+    /// Meter readings of this frame, falling back slowly: per track, and master left/right.
+    levels: Vec<f32>,
+    master_level: (f32, f32),
+    master_peak: f32,
     pub warnings: Vec<String>,
     /// Auditioned notes waiting for their note-off: (when, track, pitch).
     ringing: Vec<(Instant, usize, u8)>,
@@ -41,6 +48,10 @@ impl Audio {
             presets: HashMap::new(),
             signature: None,
             synced: None,
+            effects: Vec::new(),
+            levels: Vec::new(),
+            master_level: (0.0, 0.0),
+            master_peak: 0.0,
             meters: Arc::from(Vec::new()),
             warnings: Vec::new(),
             ringing: Vec::new(),
@@ -92,13 +103,72 @@ impl Audio {
             self.signature = Some(signature);
             self.send(Msg::SetGraph(Box::new(graph)));
         } else {
+            // Effects: swap a chain whose make-up changed, otherwise send what moved.
+            for (i, t) in comp.tracks().iter().enumerate() {
+                let (now, sent) = (t.effects(), self.effects.get(i).map_or(&[][..], |e| e.as_slice()));
+                if now == sent {
+                    continue;
+                }
+                let same_chain = now.len() == sent.len() && now.iter().zip(sent).all(|(a, b)| (a.id, a.kind) == (b.id, b.kind));
+                if !same_chain {
+                    self.send(Msg::SetEffects { track: i, effects: effects::chain(t, rate) });
+                    continue;
+                }
+                let mut changes = Vec::new();
+                for (j, (a, b)) in now.iter().zip(sent).enumerate() {
+                    if a.bypass != b.bypass {
+                        changes.push(Msg::SetBypass { track: i, effect: j, on: a.bypass });
+                    }
+                    for (index, value) in a.params.iter().enumerate().filter(|(k, v)| b.params.get(*k) != Some(*v)) {
+                        changes.push(Msg::SetParam { track: i, effect: j, index, value: *value });
+                    }
+                }
+                for msg in changes {
+                    self.send(msg);
+                }
+            }
             let any_solo = comp.tracks().iter().any(|t| t.solo);
             for (i, t) in comp.tracks().iter().enumerate() {
                 let mute = t.mute || (any_solo && !t.solo);
                 self.send(Msg::SetMix { track: i, gain: t.gain, pan: t.pan, mute });
             }
         }
+        self.effects = comp.tracks().iter().map(|t| t.effects().to_vec()).collect();
+        self.send(Msg::SetMaster(comp.master()));
         self.send(Msg::SetPlayback(Box::new(Playback::compile(comp, rate))));
+    }
+
+    /// Read the meters. Call once a frame; the getters below return what was read.
+    pub fn update_levels(&mut self) {
+        const FALL: f32 = 0.88;
+        self.levels.resize(self.meters.len(), 0.0);
+        for (level, meter) in self.levels.iter_mut().zip(self.meters.iter()) {
+            *level = take_peak(meter).max(*level * FALL);
+        }
+        let (l, r) = match &self.out {
+            Some(o) => (take_peak(&o.controller.shared.peak[0]), take_peak(&o.controller.shared.peak[1])),
+            None => (0.0, 0.0),
+        };
+        self.master_peak = l.max(r);
+        self.master_level = (l.max(self.master_level.0 * FALL), r.max(self.master_level.1 * FALL));
+    }
+
+    /// Whether any meter is still falling (so the display should keep refreshing).
+    pub fn levels_moving(&self) -> bool {
+        self.levels.iter().chain([&self.master_level.0, &self.master_level.1]).any(|l| *l > 0.001)
+    }
+
+    pub fn track_level(&self, track: usize) -> f32 {
+        self.levels.get(track).copied().unwrap_or(0.0)
+    }
+
+    pub fn master_levels(&self) -> (f32, f32) {
+        self.master_level
+    }
+
+    /// Loudest master sample since the previous frame.
+    pub fn master_peak(&self) -> f32 {
+        self.master_peak
     }
 
     pub fn is_playing(&self) -> bool {
@@ -136,6 +206,38 @@ impl Audio {
         self.send(Msg::Midi { track, msg: [0x80, pitch, 0] });
     }
 
+    /// Loop between two ticks, or play straight through.
+    pub fn set_loop(&mut self, comp: &Composition, range: Option<(Tick, Tick)>) {
+        let rate = self.sample_rate();
+        let frames = range.map(|(a, b)| (tick_to_frame(comp, a, rate), tick_to_frame(comp, b, rate)));
+        self.send(Msg::SetLoop(frames));
+    }
+
+    /// A count-in is sounding before playback starts.
+    pub fn is_counting(&self) -> bool {
+        self.out.as_ref().is_some_and(|o| o.controller.shared.counting.load(Ordering::Relaxed))
+    }
+
+    /// Click `beats` times, `seconds` apart, then play.
+    pub fn count_in(&mut self, beats: u32, seconds: f64) {
+        let beat_frames = (seconds * self.sample_rate() as f64).round() as u32;
+        self.send(Msg::CountIn { beats, beat_frames });
+    }
+
+    pub fn set_metronome(&mut self, on: bool) {
+        self.send(Msg::SetMetronome(on));
+    }
+
+    /// Whether playback stops at the end of the piece (off while recording).
+    pub fn stop_at_end(&mut self, on: bool) {
+        self.send(Msg::SetStopAtEnd(on));
+    }
+
+    /// Pass a channel message (controller, pitch bend) to a track's instrument.
+    pub fn midi(&mut self, track: usize, msg: [u8; 3]) {
+        self.send(Msg::Midi { track, msg });
+    }
+
     /// Sound a note for a moment.
     pub fn audition(&mut self, track: usize, pitch: u8, vel: u8) {
         if self.is_playing() {
@@ -155,18 +257,6 @@ impl Audio {
             self.note_off(track, pitch);
         }
         !self.ringing.is_empty()
-    }
-
-    /// Peak level of a track since the last call.
-    pub fn track_peak(&self, track: usize) -> f32 {
-        self.meters.get(track).map_or(0.0, take_peak)
-    }
-
-    pub fn master_peak(&self) -> (f32, f32) {
-        match &self.out {
-            Some(o) => (take_peak(&o.controller.shared.peak[0]), take_peak(&o.controller.shared.peak[1])),
-            None => (0.0, 0.0),
-        }
     }
 
     /// Presets of a SoundFont (the default one for `None`), sorted by bank and program.

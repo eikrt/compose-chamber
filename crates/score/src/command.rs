@@ -1,6 +1,7 @@
 //! Edit commands. Each is a pure function from one snapshot to the next.
 
-use crate::model::{Composition, Id, Instrument, Note, Segment, Track};
+use crate::effect::Effect;
+use crate::model::{Composition, Id, Instrument, Note, Section, Segment, Track};
 use crate::quantize::Quantize;
 use crate::time::{Tick, TimeSig};
 use serde::{Deserialize, Serialize};
@@ -48,11 +49,28 @@ pub enum Command {
         solo: Option<bool>,
     },
 
+    /// Put an effect in a track's chain, at the end unless `index` is given.
+    AddEffect { track: Id, effect: Effect, index: Option<usize> },
+    RemoveEffect { track: Id, effect: Id },
+    MoveEffect { track: Id, effect: Id, index: usize },
+    /// Switch an effect off or on, or change one setting (index, value).
+    SetEffect { track: Id, effect: Id, bypass: Option<bool>, param: Option<(usize, f32)> },
+    /// Gain on the mix of all tracks.
+    SetMaster { gain: f32 },
+    /// Replace the form of the piece. A section that is kept (same id) takes the
+    /// segments that start in it along to its new place.
+    SetStructure { sections: Vec<Section> },
+
     AddSegment { track: Id, segment: Segment },
     RemoveSegment { segment: Id },
     /// Move to a new start, and to another track if `track` is given.
     MoveSegment { segment: Id, start: Tick, track: Option<Id> },
     SetSegment { segment: Id, name: Option<String>, len: Option<Tick>, repeats: Option<u32> },
+    /// Link a segment into a group (segments with the same link share notes and
+    /// length), or unlink it with `None`. Joining a group takes over its music.
+    SetLink { segment: Id, link: Option<Id> },
+    /// Cut a segment loose from the form, or let the form place it again.
+    SetFree { segment: Id, free: bool },
     /// Split at an absolute tick inside the first pass. Repeats are dropped.
     SplitSegment { segment: Id, at: Tick },
     /// Merge `second` into `first` (same track). Repeats are dropped.
@@ -121,10 +139,20 @@ impl Command {
             Command::RemoveTrack { .. } => "Remove track",
             Command::MoveTrack { .. } => "Move track",
             Command::SetTrack { .. } => "Change track",
+            Command::AddEffect { .. } => "Add effect",
+            Command::RemoveEffect { .. } => "Remove effect",
+            Command::MoveEffect { .. } => "Move effect",
+            Command::SetEffect { .. } => "Change effect",
+            Command::SetMaster { .. } => "Change master volume",
+            Command::SetStructure { .. } => "Change structure",
             Command::AddSegment { .. } => "Add segment",
             Command::RemoveSegment { .. } => "Remove segment",
             Command::MoveSegment { .. } => "Move segment",
             Command::SetSegment { .. } => "Change segment",
+            Command::SetLink { link: Some(_), .. } => "Link segment",
+            Command::SetLink { link: None, .. } => "Unlink segment",
+            Command::SetFree { free: true, .. } => "Unlink segment",
+            Command::SetFree { free: false, .. } => "Relink segment",
             Command::SplitSegment { .. } => "Split segment",
             Command::JoinSegments { .. } => "Join segments",
             Command::AddNotes { .. } => "Add notes",
@@ -194,6 +222,77 @@ impl Command {
                 }
             }
 
+            Command::AddEffect { track, effect, index } => {
+                let mut effect = effect.clone();
+                effect.sanitize();
+                if effect.id == Id::NEW {
+                    effect.id = c.fresh_id();
+                } else if c.tracks.iter().any(|t| t.effects.iter().any(|e| e.id == effect.id)) {
+                    return Err(EditError::Invalid("effect id already in use"));
+                }
+                let t = c.track_mut(*track)?;
+                let at = index.unwrap_or(t.effects.len()).min(t.effects.len());
+                t.effects.insert(at, effect);
+            }
+            Command::RemoveEffect { track, effect } => {
+                let t = c.track_mut(*track)?;
+                let i = t.effects.iter().position(|e| e.id == *effect).ok_or(EditError::Invalid("no such effect"))?;
+                t.effects.remove(i);
+            }
+            Command::MoveEffect { track, effect, index } => {
+                let t = c.track_mut(*track)?;
+                let i = t.effects.iter().position(|e| e.id == *effect).ok_or(EditError::Invalid("no such effect"))?;
+                let e = t.effects.remove(i);
+                t.effects.insert((*index).min(t.effects.len()), e);
+            }
+            Command::SetEffect { track, effect, bypass, param } => {
+                let t = c.track_mut(*track)?;
+                let e = t.effects.iter_mut().find(|e| e.id == *effect).ok_or(EditError::Invalid("no such effect"))?;
+                if let Some(v) = bypass {
+                    e.bypass = *v;
+                }
+                if let Some((index, value)) = param {
+                    let spec = e.kind.params().get(*index).ok_or(EditError::Invalid("no such effect setting"))?;
+                    e.params.resize(e.kind.params().len(), 0.0);
+                    e.params[*index] = if value.is_finite() { value.clamp(spec.min, spec.max) } else { spec.default };
+                }
+            }
+            Command::SetMaster { gain } => {
+                c.master = if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 1.0 };
+            }
+            Command::SetStructure { sections } => {
+                let old: Vec<(Id, Tick, Tick)> = c.section_spans().iter().map(|s| (s.section.id, s.start, s.end)).collect();
+                let mut sections = sections.clone();
+                let mut seen = HashSet::new();
+                for s in &mut sections {
+                    s.bars = s.bars.clamp(1, 999);
+                    s.times = s.times.clamp(1, 999);
+                    if s.id == Id::NEW {
+                        s.id = c.fresh_id();
+                    }
+                    if !seen.insert(s.id) {
+                        return Err(EditError::Invalid("section id used twice"));
+                    }
+                }
+                c.sections = Arc::new(sections);
+                let new: HashMap<Id, Tick> = c.section_spans().iter().map(|s| (s.section.id, s.start)).collect();
+                for track in &mut c.tracks {
+                    let target = |seg: &Segment| {
+                        let (id, start, _) = old.iter().find(|(_, a, b)| (*a..*b).contains(&seg.start))?;
+                        Some(new.get(id)? + (seg.start - start)).filter(|t| *t != seg.start)
+                    };
+                    if track.segments.iter().any(|s| target(s).is_some()) {
+                        let track = Arc::make_mut(track);
+                        for seg in &mut track.segments {
+                            if let Some(start) = target(seg) {
+                                Arc::make_mut(seg).start = start;
+                            }
+                        }
+                        track.segments.sort_by_key(|s| (s.start, s.id));
+                    }
+                }
+            }
+
             Command::AddSegment { track, segment } => {
                 let ti = c.track_index(*track).ok_or(EditError::NoSuchTrack(*track))?;
                 if segment.id != Id::NEW && c.segment(segment.id).is_some() {
@@ -202,6 +301,12 @@ impl Command {
                 let mut seg = segment.clone();
                 seg.len = seg.len.max(1);
                 c.adopt_segment(&mut seg);
+                // A segment added into a link group takes on the group's music.
+                let group = c.tracks.iter().flat_map(|t| t.segments.iter()).find(|s| s.link.is_some() && s.link == seg.link);
+                if let Some(other) = group {
+                    seg.notes = other.notes.clone();
+                    seg.len = other.len;
+                }
                 c.put_segment(ti, Arc::new(seg));
             }
             Command::RemoveSegment { segment } => {
@@ -231,6 +336,18 @@ impl Command {
                     s.repeats = (*v).min(10_000);
                 }
             }
+            Command::SetLink { segment, link } => {
+                let group = c.tracks.iter().flat_map(|t| t.segments.iter()).find(|s| link.is_some() && s.link == *link && s.id != *segment).cloned();
+                let s = c.segment_mut(*segment)?;
+                s.link = *link;
+                if let Some(other) = group {
+                    s.notes = other.notes.clone();
+                    s.len = other.len;
+                }
+            }
+            Command::SetFree { segment, free } => {
+                c.segment_mut(*segment)?.free = *free;
+            }
             Command::SplitSegment { segment, at } => {
                 let (ti, seg) = c.take_segment(*segment)?;
                 let offset = at - seg.start;
@@ -242,6 +359,8 @@ impl Command {
                 tail.id = c.fresh_id();
                 head.len = offset;
                 head.repeats = 0;
+                // The halves are no longer what the linked segments are.
+                head.link = None;
                 let cut = seg.notes.partition_point(|n| n.start < offset);
                 tail.notes = Arc::new(
                     seg.notes[cut..].iter().map(|n| n.shifted(-offset, 0)).collect(),
@@ -264,11 +383,25 @@ impl Command {
                 joined.start = start;
                 joined.len = end - start;
                 joined.repeats = 0;
+                joined.link = None;
+                // Linked segments share note ids: renumber the second half's clashes.
+                let taken: HashSet<Id> = a.notes.iter().map(|n| n.id).collect();
+                let second: Vec<Note> = b
+                    .notes
+                    .iter()
+                    .map(|n| {
+                        let mut n = n.shifted(b.start - start, 0);
+                        if taken.contains(&n.id) {
+                            n.id = c.fresh_id();
+                        }
+                        n
+                    })
+                    .collect();
                 let notes = joined.notes_mut();
                 for n in notes.iter_mut() {
                     *n = n.shifted(a.start - start, 0);
                 }
-                notes.extend(b.notes.iter().map(|n| n.shifted(b.start - start, 0)));
+                notes.extend(second);
                 joined.sort();
                 c.put_segment(ta, Arc::new(joined));
             }
@@ -353,6 +486,15 @@ impl Command {
                     cmd.apply_in_place(c)?;
                 }
             }
+        }
+        // What changed in one linked segment changes in all of them.
+        match self {
+            Command::AddNotes { segment, .. }
+            | Command::RemoveNotes { segment, .. }
+            | Command::ChangeNotes { segment, .. }
+            | Command::Quantize { segment, .. }
+            | Command::SetSegment { segment, .. } => c.spread_link(*segment),
+            _ => {}
         }
         Ok(())
     }

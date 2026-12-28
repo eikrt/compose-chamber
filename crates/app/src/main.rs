@@ -1,8 +1,12 @@
 mod app;
+mod arrange;
 mod audio;
 mod cli;
 mod config;
 mod doc;
+mod drums;
+mod form;
+mod midi_in;
 mod pianoroll;
 mod staff;
 

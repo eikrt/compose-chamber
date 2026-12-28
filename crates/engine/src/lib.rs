@@ -5,6 +5,7 @@
 //! frees: data arrives and leaves through queues.
 
 mod engine;
+pub mod effects;
 pub mod live;
 mod playback;
 mod processor;
@@ -12,8 +13,8 @@ pub mod render;
 mod sf;
 mod sf_load;
 
-pub use engine::{Engine, Garbage, Graph, MAX_BLOCK, Msg, Shared, TrackNode, take_peak};
-pub use playback::{PlayEvent, Playback, frame_to_tick, tick_to_frame};
+pub use engine::{Engine, Garbage, Graph, MAX_BLOCK, Msg, Shared, Slot, TrackNode, take_peak};
+pub use playback::{Click, PlayEvent, Playback, frame_to_tick, tick_to_frame};
 pub use processor::{ParamInfo, Processor, TimedEvent};
 pub use sf::{FontCache, SfSynth, build_graph, find_default_soundfont};
 pub use sf_load::load as load_soundfont;

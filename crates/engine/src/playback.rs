@@ -10,10 +10,23 @@ pub struct PlayEvent {
     pub msg: [u8; 3],
 }
 
+/// A metronome beat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Click {
+    pub frame: u64,
+    /// First beat of a bar.
+    pub accent: bool,
+}
+
+/// Bars of metronome beats laid out after the end of the piece, for recording past it.
+const CLICK_BARS_AFTER_END: i64 = 64;
+
 /// The score flattened for the audio thread: time-sorted, in frames.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Playback {
     pub events: Vec<PlayEvent>,
+    /// Every beat of the metre, running on past the end of the composition.
+    pub clicks: Vec<Click>,
     /// Frame at which the composition ends.
     pub length: u64,
 }
@@ -55,7 +68,18 @@ impl Playback {
         events.sort_by_key(|e| (e.frame, e.msg[0], e.track, e.msg[1]));
         let length = tick_to_frame(comp, comp.end(), sample_rate)
             .max(events.last().map_or(0, |e| e.frame));
-        Playback { events, length }
+        let meter = comp.meter();
+        let last_bar = meter.bar_at(comp.end()).0 + CLICK_BARS_AFTER_END;
+        let mut clicks = Vec::new();
+        for bar in 0..=last_bar {
+            let start = meter.bar_start(bar);
+            let sig = meter.sig_at(start);
+            for beat in 0..sig.num as Tick {
+                let frame = tick_to_frame(comp, start + beat * sig.beat_ticks(), sample_rate);
+                clicks.push(Click { frame, accent: beat == 0 });
+            }
+        }
+        Playback { events, clicks, length }
     }
 }
 

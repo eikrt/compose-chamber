@@ -11,6 +11,7 @@ pub fn render(comp: &Composition, graph: Graph, sample_rate: u32, max_tail_secs:
     let length = playback.length as usize;
     let mut engine = Engine::new(sample_rate);
     engine.handle(Msg::SetGraph(Box::new(graph)));
+    engine.handle(Msg::SetMaster(comp.master()));
     engine.handle(Msg::SetPlayback(Box::new(playback)));
     engine.handle(Msg::SetStopAtEnd(false));
     engine.handle(Msg::Play);

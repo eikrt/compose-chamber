@@ -2,10 +2,31 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Settings kept between runs in `$XDG_CONFIG_HOME/compose-chamber/config.json`.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub soundfont: Option<PathBuf>,
+    /// MIDI input port; `None` picks the first one found.
+    #[serde(default)]
+    pub midi_input: Option<String>,
+    #[serde(default)]
+    pub metronome: bool,
+    /// Count in one bar before recording.
+    #[serde(default = "yes")]
+    pub count_in: bool,
+    /// MIDI input switched off.
+    #[serde(default)]
+    pub midi_off: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { soundfont: None, metronome: false, count_in: true, midi_input: None, midi_off: false }
+    }
 }
 
 fn path() -> Option<PathBuf> {

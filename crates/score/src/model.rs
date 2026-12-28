@@ -3,6 +3,7 @@
 //! Snapshots share structure: a `Composition` clone copies only a few `Arc`s, and an
 //! edit copies just the track and segment it touches.
 
+use crate::effect::Effect;
 use crate::time::{MeterMap, TempoMap, Tick};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -137,6 +138,14 @@ pub struct Segment {
     pub len: Tick,
     /// Extra passes played straight after the first.
     pub repeats: u32,
+    /// Segments with the same link are one piece of music in several places: their
+    /// notes and length change together.
+    #[serde(default)]
+    pub link: Option<Id>,
+    /// Cut loose from the form: it is not moved, copied over, repeated or measured
+    /// by the sections of the piece, whatever its label.
+    #[serde(default)]
+    pub free: bool,
     /// Sorted by `(start, pitch, id)`.
     pub(crate) notes: Arc<Vec<Note>>,
 }
@@ -149,6 +158,8 @@ impl Segment {
             start,
             len: len.max(1),
             repeats: 0,
+            link: None,
+            free: false,
             notes: Arc::new(Vec::new()),
         }
     }
@@ -221,6 +232,9 @@ pub struct Track {
     pub pan: f32,
     pub mute: bool,
     pub solo: bool,
+    /// Effects after the instrument, in order.
+    #[serde(default)]
+    pub(crate) effects: Vec<Effect>,
     pub(crate) segments: Vec<Arc<Segment>>,
 }
 
@@ -234,6 +248,7 @@ impl Track {
             pan: 0.0,
             mute: false,
             solo: false,
+            effects: Vec::new(),
             segments: Vec::new(),
         }
     }
@@ -246,6 +261,41 @@ impl Track {
     pub fn segments(&self) -> &[Arc<Segment>] {
         &self.segments
     }
+
+    pub fn effects(&self) -> &[Effect] {
+        &self.effects
+    }
+}
+
+/// A named stretch of the piece's form: an intro, a verse, a chorus. Sections follow
+/// one another from the first bar, and ones with the same name are repeats of each other.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Section {
+    pub id: Id,
+    pub name: String,
+    /// Length in bars, all passes together.
+    pub bars: u32,
+    /// How many times the section's music is played through.
+    #[serde(default = "once")]
+    pub times: u32,
+}
+
+fn once() -> u32 {
+    1
+}
+
+impl Section {
+    pub fn new(name: impl Into<String>, bars: u32) -> Section {
+        Section { id: Id::NEW, name: name.into(), bars, times: 1 }
+    }
+}
+
+/// A section with the ticks it covers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Span<'a> {
+    pub section: &'a Section,
+    pub start: Tick,
+    pub end: Tick,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -253,7 +303,17 @@ pub struct Composition {
     pub(crate) tracks: Vec<Arc<Track>>,
     pub(crate) tempo: Arc<TempoMap>,
     pub(crate) meter: Arc<MeterMap>,
+    /// The form of the piece, in order from bar one.
+    #[serde(default)]
+    pub(crate) sections: Arc<Vec<Section>>,
+    /// Linear gain on the mix of all tracks.
+    #[serde(default = "unity")]
+    pub(crate) master: f32,
     pub(crate) next_id: u64,
+}
+
+fn unity() -> f32 {
+    1.0
 }
 
 impl Default for Composition {
@@ -262,6 +322,8 @@ impl Default for Composition {
             tracks: Vec::new(),
             tempo: Arc::new(TempoMap::default()),
             meter: Arc::new(MeterMap::default()),
+            sections: Arc::new(Vec::new()),
+            master: 1.0,
             next_id: 1,
         }
     }
@@ -278,6 +340,32 @@ impl Composition {
 
     pub fn meter(&self) -> &MeterMap {
         &self.meter
+    }
+
+    pub fn sections(&self) -> &[Section] {
+        &self.sections
+    }
+
+    /// The sections with their places on the timeline.
+    pub fn section_spans(&self) -> Vec<Span<'_>> {
+        let mut bar = 0i64;
+        self.sections
+            .iter()
+            .map(|section| {
+                let start = self.meter.bar_start(bar);
+                bar += section.bars as i64;
+                Span { section, start, end: self.meter.bar_start(bar) }
+            })
+            .collect()
+    }
+
+    /// The section a tick falls in.
+    pub fn section_at(&self, tick: Tick) -> Option<Span<'_>> {
+        self.section_spans().into_iter().find(|s| (s.start..s.end).contains(&tick))
+    }
+
+    pub fn master(&self) -> f32 {
+        self.master
     }
 
     pub fn track(&self, id: Id) -> Option<&Arc<Track>> {
@@ -299,14 +387,11 @@ impl Composition {
         self.locate_segment(id).map(|(ti, si)| &self.tracks[ti].segments[si])
     }
 
-    /// Tick at which the last segment ends.
+    /// Tick at which the piece ends: the end of the last segment or of the form,
+    /// whichever is later.
     pub fn end(&self) -> Tick {
-        self.tracks
-            .iter()
-            .flat_map(|t| t.segments.iter())
-            .map(|s| s.end())
-            .max()
-            .unwrap_or(0)
+        let form = self.meter.bar_start(self.sections.iter().map(|s| s.bars as i64).sum());
+        self.tracks.iter().flat_map(|t| t.segments.iter()).map(|s| s.end()).max().unwrap_or(0).max(form)
     }
 
     pub fn note_count(&self) -> usize {
@@ -334,10 +419,40 @@ impl Composition {
         }
     }
 
+    /// The segments linked with this one, itself excluded.
+    pub fn linked(&self, segment: Id) -> Vec<&Arc<Segment>> {
+        let Some(link) = self.segment(segment).and_then(|s| s.link) else { return Vec::new() };
+        self.tracks.iter().flat_map(|t| t.segments.iter()).filter(|s| s.link == Some(link) && s.id != segment).collect()
+    }
+
+    /// Give a segment's notes and length to everything linked with it.
+    pub(crate) fn spread_link(&mut self, segment: Id) {
+        let Some(source) = self.segment(segment).filter(|s| s.link.is_some()).cloned() else { return };
+        for track in &mut self.tracks {
+            let stale = |s: &Arc<Segment>| s.link == source.link && s.id != source.id && (!Arc::ptr_eq(&s.notes, &source.notes) || s.len != source.len);
+            if track.segments.iter().any(stale) {
+                for seg in Arc::make_mut(track).segments.iter_mut().filter(|s| stale(s)) {
+                    let seg = Arc::make_mut(seg);
+                    // The same list, shared: linked segments also share note ids.
+                    seg.notes = source.notes.clone();
+                    seg.len = source.len;
+                }
+            }
+        }
+    }
+
     /// Make sure `next_id` is above every id in use (after loading a file).
     pub fn repair_ids(&mut self) {
         let mut max = 0;
-        for t in &self.tracks {
+        if !self.master.is_finite() {
+            self.master = 1.0;
+        }
+        max = self.sections.iter().fold(max, |m, s| m.max(s.id.0));
+        for t in &mut self.tracks {
+            if t.effects.iter().any(|e| e.params.len() != e.kind.params().len()) {
+                Arc::make_mut(t).effects.iter_mut().for_each(Effect::sanitize);
+            }
+            max = t.effects.iter().fold(max, |m, e| m.max(e.id.0));
             max = max.max(t.id.0);
             for s in &t.segments {
                 max = max.max(s.id.0);

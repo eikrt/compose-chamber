@@ -206,3 +206,90 @@ fn split_then_join_restores_notes() {
     assert_eq!(joined.segment(id).unwrap().notes(), c.segment(id).unwrap().notes());
     assert_eq!(joined.segment(id).unwrap().len, 3840);
 }
+
+#[test]
+fn restructuring_carries_segments_with_their_sections() {
+    use cc_score::*;
+    let bar = 4 * PPQ;
+    let track = Track::new("t", Instrument::None)
+        .with_segment(Segment::new("in intro", 0, 2 * bar))
+        .with_segment(Segment::new("in a", 4 * bar + PPQ, bar))
+        .with_segment(Segment::new("after the form", 40 * bar, bar));
+    let comp = Command::AddTrack { track, index: None }.apply(&Composition::default()).unwrap();
+    let form = vec![Section::new("Intro", 4), Section::new("A", 8), Section::new("B", 8)];
+    let comp = Command::SetStructure { sections: form }.apply(&comp).unwrap();
+    let spans: Vec<(String, Tick, Tick)> = comp.section_spans().iter().map(|s| (s.section.name.clone(), s.start, s.end)).collect();
+    assert_eq!(spans, [("Intro".into(), 0, 4 * bar), ("A".into(), 4 * bar, 12 * bar), ("B".into(), 12 * bar, 20 * bar)]);
+    assert_eq!(comp.section_at(5 * bar).unwrap().section.name, "A");
+    assert!(comp.section_at(20 * bar).is_none());
+
+    // B moves in front of A and the intro shrinks: A's segment follows A.
+    let s = comp.sections().to_vec();
+    let reordered = vec![Section { bars: 2, ..s[0].clone() }, s[2].clone(), s[1].clone()];
+    let moved = Command::SetStructure { sections: reordered }.apply(&comp).unwrap();
+    let starts: Vec<(String, Tick)> = moved.tracks()[0].segments().iter().map(|s| (s.name.clone(), s.start)).collect();
+    assert_eq!(starts, [("in intro".into(), 0), ("in a".into(), 10 * bar + PPQ), ("after the form".into(), 40 * bar)]);
+    // Dropping a section leaves what was in it where it is.
+    let dropped = Command::SetStructure { sections: vec![s[0].clone()] }.apply(&comp).unwrap();
+    assert_eq!(dropped.tracks()[0].segments()[1].start, 4 * bar + PPQ);
+}
+
+#[test]
+fn linked_segments_change_together() {
+    use cc_score::*;
+    let bar = 4 * PPQ;
+    let a = Segment::new("a", 0, bar).with_notes(vec![Note::new(0, PPQ, 60, 100)]);
+    let track = Track::new("t", Instrument::None).with_segment(a).with_segment(Segment::new("other", 4 * bar, 2 * bar));
+    let comp = Command::AddTrack { track, index: None }.apply(&Composition::default()).unwrap();
+    let (first, other) = (comp.tracks()[0].segments()[0].id, comp.tracks()[0].segments()[1].id);
+
+    // Link the first, add a linked copy elsewhere, and pull an existing segment in.
+    let mut copy = Segment::new("a again", 8 * bar, 3 * bar);
+    copy.link = Some(first);
+    let comp = Command::Batch {
+        label: "link".into(),
+        commands: vec![
+            Command::SetLink { segment: first, link: Some(first) },
+            Command::AddSegment { track: comp.tracks()[0].id, segment: copy },
+            Command::SetLink { segment: other, link: Some(first) },
+        ],
+    }
+    .apply(&comp)
+    .unwrap();
+    let shape = |c: &Composition| -> Vec<(Tick, Tick, Vec<(Tick, u8)>)> {
+        c.tracks()[0].segments().iter().map(|s| (s.start, s.len, s.notes().iter().map(|n| (n.start, n.pitch)).collect())).collect()
+    };
+    assert_eq!(shape(&comp), [(0, bar, vec![(0, 60)]), (4 * bar, bar, vec![(0, 60)]), (8 * bar, bar, vec![(0, 60)])]);
+    assert_eq!(comp.linked(first).len(), 2);
+
+    // Editing any one of them edits all: notes through the middle one, length through the last.
+    let last = comp.tracks()[0].segments()[2].id;
+    let edited = Command::AddNotes { segment: other, notes: vec![Note::new(PPQ, PPQ, 64, 100)] }.apply(&comp).unwrap();
+    let edited = Command::SetSegment { segment: last, name: Some("renamed".into()), len: Some(2 * bar), repeats: None }.apply(&edited).unwrap();
+    let both = vec![(0, 60), (PPQ, 64)];
+    assert_eq!(shape(&edited), [(0, 2 * bar, both.clone()), (4 * bar, 2 * bar, both.clone()), (8 * bar, 2 * bar, both.clone())]);
+    assert_eq!(edited.tracks()[0].segments()[0].name, "a", "names stay each segment's own");
+    // The snapshot before the edit is untouched (undo).
+    assert_eq!(shape(&comp)[1].2, [(0, 60)]);
+
+    // Unlinked, a segment goes its own way; two linked ones can be joined.
+    let free = Command::SetLink { segment: other, link: None }.apply(&edited).unwrap();
+    let free = Command::RemoveNotes { segment: first, ids: vec![free.tracks()[0].segments()[0].notes()[0].id] }.apply(&free).unwrap();
+    assert_eq!(shape(&free), [(0, 2 * bar, vec![(PPQ, 64)]), (4 * bar, 2 * bar, both.clone()), (8 * bar, 2 * bar, vec![(PPQ, 64)])]);
+    let joined = Command::JoinSegments { first, second: last }.apply(&free).unwrap();
+    let ids: std::collections::HashSet<Id> = joined.tracks()[0].segments()[0].notes().iter().map(|n| n.id).collect();
+    assert_eq!(ids.len(), 2, "joined notes have ids of their own");
+    assert!(joined.tracks()[0].segments()[0].link.is_none());
+}
+
+#[test]
+fn the_piece_lasts_as_long_as_its_form() {
+    use cc_score::*;
+    let bar = 4 * PPQ;
+    let track = Track::new("t", Instrument::None).with_segment(Segment::new("a", 0, 2 * bar));
+    let comp = Command::AddTrack { track, index: None }.apply(&Composition::default()).unwrap();
+    assert_eq!(comp.end(), 2 * bar);
+    let form = vec![Section::new("Intro", 4), Section::new("A", 8)];
+    let comp = Command::SetStructure { sections: form }.apply(&comp).unwrap();
+    assert_eq!(comp.end(), 12 * bar);
+}

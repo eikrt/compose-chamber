@@ -98,7 +98,8 @@ fn edit_selected(doc: &mut Doc, roll: &PianoRoll, label: &str, change: impl Fn(N
 }
 
 impl StaffView {
-    fn len(&self) -> Tick {
+    /// Length in ticks of the chosen note value.
+    pub fn len(&self) -> Tick {
         cc_engrave::ticks(self.value, self.dotted)
     }
 
@@ -364,8 +365,9 @@ impl StaffView {
                 if let Some(n) = hovered {
                     ui.ctx().set_cursor_icon(if self.drag.is_some() { CursorIcon::Grabbing } else { CursorIcon::Grab });
                     if self.drag.is_none() {
-                        let name = format!("{}{}", n.spelling.name(), n.spelling.octave(n.pitch));
-                        response.on_hover_text_at_pointer(name);
+                        // The text font has no sharp or flat signs.
+                        let letter = n.spelling.name().replace('♯', "#").replace('♭', "b").replace('𝄪', "x").replace('𝄫', "bb");
+                        response.on_hover_text_at_pointer(format!("{letter}{}", n.spelling.octave(n.pitch)));
                     }
                 } else if roll.tool == Tool::Draw && self.drag.is_none() {
                     // Ghost of the note a click would add.

@@ -123,6 +123,96 @@ fn seek_pause_and_loop() {
 }
 
 #[test]
+fn editing_while_playing_keeps_notes_sounding() {
+    let held = Note::new(0, 3840, 48, 100);
+    let comp = |extra: Vec<Note>| one_track(extra, 3840, Instrument::None);
+    let (graph, log, resets) = probe_graph(1.0, 0.0);
+    let mut e = Engine::new(48000);
+    e.handle(Msg::SetGraph(Box::new(graph)));
+    e.handle(Msg::SetPlayback(Box::new(Playback::compile(&comp(vec![held]), 48000))));
+    e.handle(Msg::Play);
+    let mut buf = vec![0.0f32; 2 * 12000];
+    e.process(&mut buf, 2);
+
+    // A note is added behind the play position, as recording does, while a key is
+    // held on the keyboard: neither the long note nor the live one is cut off.
+    e.handle(Msg::Midi { track: 0, msg: [0x90, 72, 90] });
+    let added = Playback::compile(&comp(vec![held, Note::new(0, 200, 60, 100)]), 48000);
+    e.handle(Msg::SetPlayback(Box::new(added)));
+    e.process(&mut buf, 2);
+    assert!(resets.lock().unwrap().is_empty(), "nothing is released wholesale");
+    let msgs: Vec<[u8; 3]> = log.lock().unwrap().iter().map(|e| e.1).collect();
+    assert_eq!(msgs, vec![[0x90, 48, 100], [0x90, 72, 90]]);
+
+    // Deleting the long note while it sounds ends just that note.
+    e.handle(Msg::SetPlayback(Box::new(Playback::compile(&comp(vec![Note::new(0, 200, 60, 100)]), 48000))));
+    e.process(&mut buf, 2);
+    assert!(resets.lock().unwrap().is_empty());
+    assert_eq!(log.lock().unwrap().last().unwrap().1, [0x80, 48, 0]);
+    assert_eq!(log.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn metronome_clicks_on_every_beat() {
+    // No tracks: whatever is heard is the metronome. 120 bpm, a beat is 24000 frames.
+    let comp = one_track(vec![], 3840, Instrument::None);
+    let playback = Playback::compile(&comp, 48000);
+    let beats: Vec<(u64, bool)> = playback.clicks.iter().take(5).map(|c| (c.frame, c.accent)).collect();
+    assert_eq!(beats, [(0, true), (24000, false), (48000, false), (72000, false), (96000, true)]);
+    assert!(playback.clicks.last().unwrap().frame > playback.length, "beats run on for recording");
+
+    let mut e = Engine::new(48000);
+    e.handle(Msg::SetPlayback(Box::new(playback)));
+    e.handle(Msg::Play);
+    let mut buf = vec![0.0f32; 2 * 48000];
+    e.process(&mut buf, 2);
+    assert!(buf.iter().all(|s| *s == 0.0), "silent unless switched on");
+
+    e.handle(Msg::Seek(0));
+    e.handle(Msg::SetMetronome(true));
+    assert_no_alloc(|| e.process(&mut buf, 2));
+    let loud = |buf: &[f32], from: usize, to: usize| buf[2 * from..2 * to].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(loud(&buf, 0, 500) > 0.2 && loud(&buf, 24000, 24500) > 0.2, "a click on each beat");
+    assert!(loud(&buf, 12000, 24000) == 0.0, "and quiet in between");
+    // Stopped, it is silent again.
+    e.handle(Msg::Pause);
+    e.process(&mut buf, 2);
+    assert!(loud(&buf, 4800, 48000) == 0.0);
+}
+
+#[test]
+fn count_in_clicks_then_starts_on_time() {
+    let (graph, log, _) = probe_graph(0.0, 0.0);
+    let mut e = Engine::new(48000);
+    e.handle(Msg::SetGraph(Box::new(graph)));
+    e.handle(Msg::SetPlayback(Box::new(Playback::compile(&quarters(), 48000))));
+    let shared = e.shared();
+    let loud = |buf: &[f32], from: usize, to: usize| buf[2 * from..2 * to].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+
+    // Two beats of 1000 frames: clicks at 0 and 1000, the piece starts at 2000.
+    e.handle(Msg::CountIn { beats: 2, beat_frames: 1000 });
+    let mut buf = vec![0.0f32; 2 * 1500];
+    e.process(&mut buf, 2);
+    assert!(loud(&buf, 0, 100) > 0.2 && loud(&buf, 1000, 1100) > 0.2);
+    assert_eq!(e.position(), 0);
+    assert!(!e.is_playing() && shared.counting.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(log.lock().unwrap().is_empty());
+    e.process(&mut buf, 2);
+    assert!(e.is_playing() && !shared.counting.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(e.position(), 1000);
+    // The first note sounds exactly when the count-in ends (frame 2000 of output).
+    assert_eq!(log.lock().unwrap()[0], (2000, [0x90, 60, 100]));
+
+    // Pausing during a count-in cancels it.
+    e.handle(Msg::Pause);
+    e.handle(Msg::CountIn { beats: 4, beat_frames: 1000 });
+    e.process(&mut buf, 2);
+    e.handle(Msg::Pause);
+    e.process(&mut buf, 2);
+    assert!(!e.is_playing() && !shared.counting.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
 fn mixing_gain_pan_mute_and_channel_layouts() {
     let (graph, _, _) = probe_graph(0.5, 0.0);
     let meters = graph.meters.clone();

@@ -1,8 +1,13 @@
 //! The editor window.
 
+mod mixer;
+
+use crate::arrange::{self, Arrange};
 use crate::audio::Audio;
 use crate::config::Config;
 use crate::doc::Doc;
+use crate::drums::{self, DrumGrid};
+use crate::midi_in::{MidiIn, Recorder, StepInput};
 use crate::pianoroll::{PianoRoll, RollEvent, SNAPS, Tool};
 use crate::staff::StaffView;
 use anyhow::Result;
@@ -23,18 +28,45 @@ enum Pending {
     Quit,
 }
 
+/// Height of the mixer panel.
+const MIXER_H: f32 = 290.0;
+
 /// Which editor shows the open segment.
 #[derive(Clone, Copy, PartialEq)]
 enum View {
     Roll,
     Staff,
+    Drums,
+    Tracks,
 }
 
 pub struct App {
     doc: Doc,
     roll: PianoRoll,
     staff: StaffView,
+    drums: DrumGrid,
+    arrange: Arrange,
+    /// The form field of the track view, while it is being typed in.
+    form_text: String,
+    show_mixer: bool,
+    /// The effect whose settings the mixer shows: (track, effect).
+    effect: Option<(Id, Id)>,
     view: View,
+    /// Play the open segment round and round.
+    looping: bool,
+    /// The loop the engine was last told about, in ticks, with the document revision.
+    loop_sent: Option<(Tick, Tick, u64)>,
+    midi: MidiIn,
+    /// Record what is played on the MIDI keyboard while the piece plays.
+    record: bool,
+    /// Enter what is played on the MIDI keyboard at the cursor while stopped.
+    step: bool,
+    recorder: Recorder,
+    /// Playback runs on past the end of the piece, so that recording can.
+    rolling: bool,
+    step_input: StepInput,
+    /// Keys sounding through the instrument: (track, pitch).
+    thru: Vec<(usize, u8)>,
     audio: Audio,
     config: Config,
     /// Project directory, once saved or opened.
@@ -66,7 +98,7 @@ fn pick(dialog: rfd::FileDialog, start: Option<&Path>) -> rfd::FileDialog {
 }
 
 impl App {
-    pub fn new(comp: Composition, path: Option<PathBuf>, soundfont: Option<PathBuf>) -> App {
+    pub fn new(comp: Composition, path: Option<PathBuf>, soundfont: Option<PathBuf>, ctx: &egui::Context) -> App {
         let mut config = Config::load();
         if let Some(font) = soundfont {
             config.soundfont = Some(font);
@@ -76,7 +108,21 @@ impl App {
             doc: Doc::new(Composition::default()),
             roll: PianoRoll::default(),
             staff: StaffView::default(),
+            drums: DrumGrid::default(),
+            arrange: Arrange::default(),
+            form_text: String::new(),
+            show_mixer: false,
+            effect: None,
             view: View::Roll,
+            looping: false,
+            loop_sent: None,
+            midi: MidiIn::new(),
+            record: false,
+            step: true,
+            recorder: Recorder::default(),
+            rolling: false,
+            step_input: StepInput::default(),
+            thru: Vec::new(),
             audio: Audio::new(font),
             config,
             path: None,
@@ -87,8 +133,15 @@ impl App {
             title: String::new(),
         };
         app.set_document(comp, path);
+        app.audio.set_metronome(app.config.metronome);
+        if !app.config.midi_off {
+            if let Some(port) = app.config.midi_input.clone().or_else(|| app.midi.default_port()) {
+                // A keyboard that is not plugged in is not worth a message.
+                let _ = app.midi.connect(&port, ctx);
+            }
+        }
         if app.audio.default_font().is_none() {
-            app.status = "No SoundFont: choose one under Audio → Default SoundFont…".into();
+            app.status = "No SoundFont: choose one under Audio > Default SoundFont…".into();
         }
         app
     }
@@ -214,16 +267,160 @@ impl App {
     // ---- transport ----
 
     fn toggle_play(&mut self) {
-        if self.audio.is_playing() {
+        if self.audio.is_playing() || self.audio.is_counting() {
             self.audio.pause();
+            return;
+        }
+        // A loop is entered from inside it.
+        if let Some((from, to)) = self.loop_range() {
+            if self.cursor < from || self.cursor >= to {
+                self.seek(from);
+            }
+        }
+        if self.record && self.config.count_in {
+            // Count in one bar at the tempo and metre under the cursor.
+            let comp = self.doc.comp();
+            let sig = comp.meter().sig_at(self.cursor);
+            let beat = comp.tempo().tick_to_secs(self.cursor + sig.beat_ticks()) - comp.tempo().tick_to_secs(self.cursor);
+            self.audio.count_in(sig.num as u32, beat);
         } else {
             self.audio.play();
+        }
+    }
+
+    /// The stretch to loop: one pass of the open segment.
+    fn loop_range(&self) -> Option<(Tick, Tick)> {
+        let seg = self.roll.segment.filter(|_| self.looping).and_then(|id| self.doc.comp().segment(id))?;
+        Some((seg.start, seg.start + seg.len))
+    }
+
+    /// Keep the engine's loop on the open segment as it moves, grows or the tempo changes.
+    fn sync_loop(&mut self) {
+        let want = self.loop_range().map(|(a, b)| (a, b, self.doc.revision));
+        if want != self.loop_sent {
+            self.loop_sent = want;
+            self.audio.set_loop(self.doc.comp(), want.map(|(a, b, _)| (a, b)));
+        }
+    }
+
+    fn add_drum_track(&mut self) {
+        let comp = self.doc.comp();
+        let len = comp.meter().bar_start(2);
+        let segment_id = Id(comp.next_id().0 + 1);
+        let track = Track::new("Drums", Instrument::drums()).with_segment(Segment::new("Pattern", 0, len));
+        if self.doc.apply(Command::AddTrack { track, index: None }) {
+            self.roll.open(Some(segment_id));
+            self.view = View::Drums;
+        }
+    }
+
+    fn set_metronome(&mut self, on: bool) {
+        self.config.metronome = on;
+        self.audio.set_metronome(on);
+        if let Err(e) = self.config.save() {
+            self.status = format!("Could not save settings: {e:#}");
         }
     }
 
     fn seek(&mut self, tick: Tick) {
         self.cursor = tick.max(0);
         self.audio.seek(self.doc.comp(), self.cursor);
+    }
+
+    // ---- MIDI input ----
+
+    fn choose_midi_input(&mut self, port: Option<String>, ctx: &egui::Context) {
+        self.config.midi_off = port.is_none();
+        match &port {
+            Some(name) => match self.midi.connect(name, ctx) {
+                Ok(()) => {
+                    self.config.midi_input = self.midi.port.clone();
+                    self.status = format!("MIDI input: {name}");
+                }
+                Err(e) => self.status = format!("{e:#}"),
+            },
+            None => {
+                self.midi.disconnect();
+                self.status = "MIDI input off".into();
+            }
+        }
+        if let Err(e) = self.config.save() {
+            self.status = format!("Could not save settings: {e:#}");
+        }
+    }
+
+    /// Length of a step-input note: the staff's note value, or the roll's grid.
+    fn step_len(&self) -> Tick {
+        match self.view {
+            View::Staff => self.staff.len(),
+            _ if self.roll.snap > 1 => self.roll.snap,
+            _ => PPQ,
+        }
+    }
+
+    /// Handle what arrived from the MIDI keyboard: sound it on the open segment's
+    /// track, and write it down if recording or step input is on.
+    fn midi_input(&mut self) {
+        if self.rolling != self.record {
+            self.rolling = self.record;
+            self.audio.stop_at_end(!self.record);
+        }
+        let events = self.midi.poll();
+        // During a count-in nothing is written down yet.
+        let counting = self.audio.is_counting();
+        let playing = self.audio.is_playing();
+        let recording = playing && self.record;
+        let (segment, snap) = (self.roll.segment, self.roll.snap);
+        if !recording && !self.recorder.is_idle() {
+            self.recorder.finish(&mut self.doc, segment, snap, self.cursor);
+        }
+        if events.is_empty() {
+            return;
+        }
+        let track = self.roll_track();
+        let now = std::time::Instant::now();
+        let seconds = self.doc.comp().tempo().tick_to_secs(self.cursor);
+        for (at, [status, d1, d2]) in events {
+            let kind = status & 0xF0;
+            let on = kind == 0x90 && d2 > 0;
+            let off = kind == 0x80 || (kind == 0x90 && d2 == 0);
+            if on {
+                if let Some(t) = track {
+                    self.audio.note_on(t, d1, d2);
+                    self.thru.push((t, d1));
+                }
+            } else if off {
+                for &(t, _) in self.thru.iter().filter(|k| k.1 == d1) {
+                    self.audio.note_off(t, d1);
+                }
+                self.thru.retain(|k| k.1 != d1);
+            } else if let (0xB0 | 0xE0, Some(t)) = (kind, track) {
+                self.audio.midi(t, [kind, d1, d2]);
+            }
+            if !(on || off) {
+                continue;
+            }
+            if recording {
+                // The message is a little older than this frame's play position.
+                let age = now.duration_since(at).as_secs_f64();
+                let tick = self.doc.comp().tempo().secs_to_tick((seconds - age).max(0.0)).round() as Tick;
+                if on {
+                    self.recorder.note_on(tick, d1, d2);
+                } else {
+                    self.recorder.note_off(&mut self.doc, segment, snap, tick, d1);
+                }
+            } else if self.step && !playing && !counting {
+                if on {
+                    let len = self.step_len();
+                    self.step_input.note_on(&mut self.doc, &mut self.roll, self.cursor, len, d1, d2);
+                } else if let Some(advance) = self.step_input.note_off(d1) {
+                    self.seek(self.cursor + advance);
+                }
+            }
+        }
+        if playing {
+            self.step_input.reset();
+        }
     }
 
     fn roll_track(&self) -> Option<usize> {
@@ -258,6 +455,9 @@ impl App {
             }
             if hit(Modifiers::NONE, Key::Home) {
                 self.seek(0);
+            }
+            if hit(Modifiers::NONE, Key::C) {
+                self.set_metronome(!self.config.metronome);
             }
         }
     }
@@ -331,19 +531,51 @@ impl App {
                 let font = self.audio.default_font().map_or("none".to_string(), |p| p.display().to_string());
                 ui.label(RichText::new(font).weak());
             });
+            ui.menu_button("MIDI", |ui| {
+                ui.label(RichText::new("Input").weak());
+                let current = self.midi.port.clone();
+                let mut choice = None;
+                if ui.radio(current.is_none(), "None").clicked() {
+                    choice = Some(None);
+                }
+                let ports = self.midi.ports();
+                for name in &ports {
+                    if ui.radio(current.as_ref() == Some(name), name).clicked() {
+                        choice = Some(Some(name.clone()));
+                    }
+                }
+                if ports.is_empty() {
+                    ui.label(RichText::new("No MIDI inputs found").weak());
+                }
+                if let Some(port) = choice {
+                    self.choose_midi_input(port, ui.ctx());
+                }
+            });
         });
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("⏮").on_hover_text("To start (Home)").clicked() {
                 self.seek(0);
             }
-            let playing = self.audio.is_playing();
+            let playing = self.audio.is_playing() || self.audio.is_counting();
             let label = if playing { "⏸" } else { "▶" };
             if ui.add_enabled(self.audio.has_output(), egui::Button::new(label)).on_hover_text("Play / pause (Space)").clicked() {
                 self.toggle_play();
             }
+            let rec = RichText::new("Rec").color(if self.record { Color32::from_rgb(255, 90, 70) } else { ui.visuals().text_color() });
+            ui.toggle_value(&mut self.record, rec).on_hover_text("Record the MIDI keyboard into the open segment while playing");
+            if ui.toggle_value(&mut self.config.metronome, "Click").on_hover_text("Metronome (C)").clicked() {
+                self.set_metronome(self.config.metronome);
+            }
+            if ui.checkbox(&mut self.config.count_in, "Count-in").on_hover_text("Count in one bar before recording starts").changed() {
+                if let Err(e) = self.config.save() {
+                    self.status = format!("Could not save settings: {e:#}");
+                }
+            }
+            ui.toggle_value(&mut self.looping, "Loop").on_hover_text("Play the open segment round and round");
+            ui.toggle_value(&mut self.step, "Step").on_hover_text("While stopped, notes played on the MIDI keyboard go in at the cursor");
             let comp = self.doc.comp();
             let (bar, bar_start, sig) = comp.meter().bar_at(self.cursor);
             let beat = (self.cursor - bar_start) / sig.beat_ticks();
@@ -369,11 +601,14 @@ impl App {
             }
             ui.separator();
 
+            ui.selectable_value(&mut self.view, View::Tracks, "Tracks").on_hover_text("All tracks on a timeline");
             ui.selectable_value(&mut self.view, View::Roll, "Piano roll");
             ui.selectable_value(&mut self.view, View::Staff, "Staff").on_hover_text("Staff notation");
+            ui.selectable_value(&mut self.view, View::Drums, "Drums").on_hover_text("Drum machine: a step grid, one row per sound");
+            ui.toggle_value(&mut self.show_mixer, "Mixer").on_hover_text("Faders, pan and effect chains");
             ui.separator();
             ui.selectable_value(&mut self.roll.tool, Tool::Draw, "✏ Draw").on_hover_text("Draw notes (D)");
-            ui.selectable_value(&mut self.roll.tool, Tool::Select, "⬚ Select").on_hover_text("Select notes (S)");
+            ui.selectable_value(&mut self.roll.tool, Tool::Select, "Select").on_hover_text("Select notes (S)");
             ui.label("Snap");
             let current = SNAPS.iter().find(|s| s.1 == self.roll.snap).map_or("?", |s| s.0);
             egui::ComboBox::from_id_salt("snap").width(90.0).selected_text(current).show_ui(ui, |ui| {
@@ -390,6 +625,10 @@ impl App {
                 }
                 ui.add(egui::Slider::new(&mut self.roll.key_h, 6.0..=30.0).show_value(false)).on_hover_text("Key height");
                 ui.checkbox(&mut self.roll.follow, "Follow");
+            } else if self.view == View::Drums {
+                self.drum_tools(ui);
+            } else if self.view == View::Tracks {
+                self.arrange_tools(ui);
             } else {
                 let (value, dotted) = (self.staff.value, self.staff.dotted);
                 for (v, name, key) in [(5u8, "1", 7), (4, "1/2", 6), (3, "1/4", 5), (2, "1/8", 4), (1, "1/16", 3), (0, "1/32", 2)] {
@@ -402,10 +641,10 @@ impl App {
                     self.staff.set_value(&mut self.doc, &self.roll, value, !dotted);
                 }
                 ui.separator();
-                if ui.button("♯").on_hover_text("Raise the selected notes a semitone (+)").clicked() {
+                if ui.button("#").on_hover_text("Raise the selected notes a semitone (+)").clicked() {
                     StaffView::alter(&mut self.doc, &self.roll, 1);
                 }
-                if ui.button("♭").on_hover_text("Lower the selected notes a semitone (-)").clicked() {
+                if ui.button("b").on_hover_text("Lower the selected notes a semitone (-)").clicked() {
                     StaffView::alter(&mut self.doc, &self.roll, -1);
                 }
                 if ui.button("Respell").on_hover_text("Write the selected notes with the other accidental (R)").clicked() {
@@ -417,6 +656,145 @@ impl App {
                 ui.checkbox(&mut self.staff.follow, "Follow");
             }
         });
+    }
+
+    /// Segment operations of the track view.
+    fn arrange_tools(&mut self, ui: &mut Ui) {
+        let comp = self.doc.comp().clone();
+        ui.label("Form");
+        let field = egui::TextEdit::singleline(&mut self.form_text).desired_width(300.0).hint_text("Intro:4 A:8 B A C A A Outro:4");
+        let r = ui.add(field).on_hover_text("The sections of the piece in order. :n plays a section n times; the same name is a repeat. A section is as long as the segments labelled with its name. Enter applies.");
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            match crate::form::parse(&self.form_text, comp.sections()) {
+                // Labelled segments are laid out by the form along with it.
+                Ok(sections) if sections.as_slice() != comp.sections() => {
+                    crate::form::apply_placed(&mut self.doc, Some(Command::SetStructure { sections }));
+                }
+                Ok(_) => {
+                    crate::form::apply_placed(&mut self.doc, None);
+                }
+                Err(e) => self.status = format!("Form: {e}"),
+            }
+        } else if !r.has_focus() {
+            // Follow the document (undo, opening a project) while not being edited.
+            let text = crate::form::to_text(self.doc.comp().sections());
+            if self.form_text != text {
+                self.form_text = text;
+            }
+        }
+        let fillable = self.roll.segment.is_some_and(|id| crate::form::can_fill(&comp, id));
+        let hint = "Put the segment in every section it belongs to, as linked copies: the sections named like its label, or else like the section it sits in";
+        if ui.add_enabled(fillable, egui::Button::new("Fill repeats")).on_hover_text(hint).on_disabled_hover_text(format!("{hint}. Needs a form, and a selected segment whose label or place matches a section.")).clicked() {
+            if let Some(id) = self.roll.segment {
+                let places = crate::form::fill_repeats(&mut self.doc, id);
+                self.status = format!("The segment is now in {places} section{}", if places == 1 { "" } else { "s" });
+            }
+        }
+        if let Some(id) = self.roll.segment.filter(|id| arrange::is_free(&comp, *id)) {
+            if ui.button("Relink").on_hover_text("Let the form place this segment again; it takes the music of the others with its label").clicked() {
+                arrange::relink(&mut self.doc, id);
+            }
+        } else {
+            let tied = self.roll.segment.filter(|id| arrange::can_unlink(&comp, *id));
+            let hint = "Edit this segment on its own: no longer a linked copy, and left alone by the form";
+            if ui.add_enabled(tied.is_some(), egui::Button::new("Unlink")).on_hover_text(hint).clicked() {
+                if let Some(id) = tied {
+                    arrange::unlink(&mut self.doc, id);
+                }
+            }
+        }
+        ui.separator();
+        let seg = self.roll.segment.and_then(|id| comp.segment(id));
+        ui.add_enabled_ui(seg.is_some(), |ui| {
+            let Some(seg) = seg else {
+                ui.label(RichText::new("Pick a segment").weak());
+                return;
+            };
+            ui.label("Label");
+            let mut name = seg.name.clone();
+            let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(90.0)).on_hover_text("What this segment is: A, Intro, Chorus…");
+            self.gesture_edit(&r, Command::SetSegment { segment: seg.id, name: Some(name), len: None, repeats: None });
+            if r.lost_focus() {
+                // A finished label says where the segment goes in the form.
+                crate::form::apply_placed(&mut self.doc, None);
+            }
+            ui.menu_button("Pick", |ui| {
+                for name in arrange::label_choices(&comp) {
+                    if ui.button(&name).clicked() {
+                        arrange::set_label(&mut self.doc, seg.id, &name);
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Label the segment with a section of the form");
+            let inside = self.cursor > seg.start && self.cursor < seg.start + seg.len;
+            if ui.add_enabled(inside, egui::Button::new("Split")).on_hover_text("Cut the segment at the play cursor").clicked() {
+                arrange::split(&mut self.doc, seg.id, self.cursor);
+            }
+            if ui.button("Duplicate").on_hover_text("Put a copy straight after the segment").clicked() {
+                if let Some(copy) = arrange::duplicate(&mut self.doc, seg.id) {
+                    self.roll.open(Some(copy));
+                }
+            }
+            if ui.button("Join").on_hover_text("Merge with the next segment on the track").clicked() {
+                arrange::join_next(&mut self.doc, seg.id);
+            }
+            if ui.button("Delete").clicked() {
+                self.doc.apply(Command::RemoveSegment { segment: seg.id });
+            }
+            let mut repeats = seg.repeats;
+            ui.label("Repeats");
+            let r = ui.add(egui::DragValue::new(&mut repeats).range(0..=999).speed(0.05));
+            self.gesture_edit(&r, Command::SetSegment { segment: seg.id, name: None, len: None, repeats: Some(repeats) });
+        });
+        ui.separator();
+        ui.label("Zoom");
+        let mut zoom = self.arrange.px_per_tick.log2();
+        if ui.add(egui::Slider::new(&mut zoom, -9.0..=-1.0).show_value(false)).changed() {
+            self.arrange.px_per_tick = zoom.exp2();
+        }
+    }
+
+    /// The editor a segment opens in: the drum grid for a kit, otherwise the piano roll.
+    fn editor_for(&self, segment: Id) -> View {
+        let comp = self.doc.comp();
+        match comp.locate_segment(segment) {
+            Some((track, _)) if drums::is_kit(&comp.tracks()[track].instrument) => View::Drums,
+            _ => View::Roll,
+        }
+    }
+
+    /// Pattern length, repeats and rows of the drum grid.
+    fn drum_tools(&mut self, ui: &mut Ui) {
+        let comp = self.doc.comp().clone();
+        let open = self.roll.segment.and_then(|id| Some((comp.locate_segment(id)?.0, comp.segment(id)?)));
+        let Some((track, seg)) = open else { return };
+        let set = |len, repeats| Command::SetSegment { segment: seg.id, name: None, len, repeats };
+        let meter = comp.meter();
+        let first = meter.bar_at(seg.start).0;
+        let mut bars = meter.bar_at(seg.start + seg.len - 1).0 - first + 1;
+        ui.label("Bars");
+        let r = ui.add(egui::DragValue::new(&mut bars).range(1..=64).speed(0.05)).on_hover_text("Length of the pattern");
+        self.gesture_edit(&r, set(Some(meter.bar_start(first + bars) - seg.start), None));
+        let mut repeats = seg.repeats;
+        ui.label("Repeats");
+        let r = ui.add(egui::DragValue::new(&mut repeats).range(0..=999).speed(0.05)).on_hover_text("Extra passes of the pattern in the piece");
+        self.gesture_edit(&r, set(None, Some(repeats)));
+        ui.separator();
+        let kit = drums::is_kit(&comp.tracks()[track].instrument);
+        egui::ComboBox::from_id_salt("drum-row").width(70.0).selected_text("+ Row").show_ui(ui, |ui| {
+            for pitch in (if kit { 27..=87u8 } else { 0..=127 }).rev() {
+                if ui.selectable_label(false, format!("{pitch}  {}", drums::row_name(pitch, kit))).clicked() {
+                    self.drums.add_row(pitch);
+                }
+            }
+        });
+        if !kit {
+            ui.label(RichText::new("Not a drum kit: pick a bank 128 preset on the track").weak());
+        }
+        ui.separator();
+        ui.label("Zoom");
+        ui.add(egui::Slider::new(&mut self.drums.cell_w, 14.0..=60.0).show_value(false));
     }
 
     /// Apply the edit of a draggable or text widget, grouping a drag or a typing
@@ -489,7 +867,7 @@ impl App {
                             *g = Some(gain);
                         }
                         self.gesture_edit(&r, cmd);
-                        let peak = self.audio.track_peak(index).min(1.0);
+                        let peak = self.audio.track_level(index).min(1.0);
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(50.0, 8.0), egui::Sense::hover());
                         ui.painter().rect_filled(rect, 2.0, Color32::from_gray(40));
                         let mut level = rect;
@@ -510,7 +888,7 @@ impl App {
                             }
                         });
                     }
-                    if ui.small_button("＋ Segment").clicked() {
+                    if ui.small_button("+ Segment").clicked() {
                         let end = track.segments().iter().map(|s| s.end()).max().unwrap_or(0);
                         let start = comp.meter().next_bar_start(end);
                         let len = comp.meter().bar_start(comp.meter().bar_at(start).0 + 4) - start;
@@ -523,7 +901,10 @@ impl App {
                     ui.separator();
                 });
             }
-            if ui.button("＋ Track").clicked() {
+            if ui.button("+ Drum track").on_hover_text("A percussion track with a pattern to program").clicked() {
+                self.add_drum_track();
+            }
+            if ui.button("+ Track").clicked() {
                 let name = format!("Track {}", comp.tracks().len() + 1);
                 let len = comp.meter().bar_start(8);
                 let segment_id = Id(comp.next_id().0 + 1);
@@ -634,8 +1015,7 @@ impl App {
                 ui.colored_label(Color32::from_rgb(230, 170, 60), format!("⚠ {w}"));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (l, r) = self.audio.master_peak();
-                let peak = l.max(r);
+                let peak = self.audio.master_peak();
                 let color = if peak > 1.0 { Color32::from_rgb(230, 80, 60) } else { ui.visuals().weak_text_color() };
                 ui.colored_label(color, format!("{:>6.1} dB", 20.0 * peak.max(1e-5).log10()));
                 ui.label(RichText::new(&self.audio.status).weak());
@@ -687,21 +1067,33 @@ impl eframe::App for App {
         }
 
         self.shortcuts(ui);
+        self.audio.update_levels();
         let playing = self.audio.is_playing();
         if playing {
             if let Some(pos) = self.audio.position(self.doc.comp()) {
                 self.cursor = pos.round() as Tick;
             }
         }
+        self.midi_input();
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("tracks").default_size(250.0).show(ui, |ui| self.tracks(ui));
+        if self.show_mixer {
+            egui::Panel::bottom("mixer").exact_size(MIXER_H).show(ui, |ui| self.mixer(ui));
+        }
         let mut events = Vec::new();
         egui::CentralPanel::no_frame().show(ui, |ui| {
             match self.view {
                 View::Roll => self.roll.ui(ui, &mut self.doc, self.cursor as f64, playing, &mut events),
+                View::Tracks => {
+                    let opened = self.arrange.ui(ui, &mut self.doc, &mut self.roll, self.cursor as f64, playing, &mut events);
+                    if let Some(id) = opened {
+                        self.view = self.editor_for(id);
+                    }
+                }
+                View::Drums => self.drums.ui(ui, &mut self.doc, &self.roll, self.cursor as f64, playing, &mut events),
                 View::Staff => self.staff.ui(ui, &mut self.doc, &mut self.roll, self.cursor as f64, playing, &mut events),
             }
         });
@@ -709,6 +1101,7 @@ impl eframe::App for App {
 
         // The engine must know the document before it gets notes for it.
         self.audio.sync(self.doc.comp(), self.doc.revision);
+        self.sync_loop();
         let track = self.roll_track();
         for e in events {
             match (e, track) {
@@ -727,7 +1120,7 @@ impl eframe::App for App {
             self.title = title.clone();
             ui.ctx().send_viewport_cmd(ViewportCommand::Title(title));
         }
-        if playing || ringing {
+        if playing || ringing || self.audio.is_counting() || self.audio.levels_moving() {
             ui.ctx().request_repaint();
         }
     }
@@ -747,7 +1140,7 @@ pub fn run(comp: Composition, path: Option<PathBuf>, soundfont: Option<PathBuf>)
         Box::new(move |cc| {
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             crate::staff::install_font(&cc.egui_ctx);
-            Ok(Box::new(App::new(comp, path, soundfont)))
+            Ok(Box::new(App::new(comp, path, soundfont, &cc.egui_ctx)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("could not start the window: {e}"))

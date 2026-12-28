@@ -19,6 +19,9 @@ impl SfSynth {
     pub fn new(font: &Arc<SoundFont>, bank: u8, program: u8, sample_rate: u32) -> Result<SfSynth> {
         let mut settings = SynthesizerSettings::new(sample_rate as i32);
         settings.maximum_polyphony = 64;
+        // The synthesizer's own reverb and chorus would colour every track (MIDI's
+        // default reverb send is 40 of 127). Effects belong to the mixer strip instead.
+        settings.enable_reverb_and_chorus = false;
         let mut synth = Synthesizer::new(font, &settings).map_err(|e| anyhow!("{e:?}"))?;
         // Channel 9 is the percussion channel; its bank is fixed at 128.
         let channel = if bank >= 128 { 9 } else { 0 };
@@ -134,7 +137,9 @@ pub fn build_graph(comp: &Composition, sample_rate: u32, fonts: &mut FontCache) 
                 warnings.push(format!("{}: {e:#}", t.name));
                 None
             });
-            TrackNode::new(instrument, t.gain, t.pan, t.mute || (any_solo && !t.solo))
+            let mut node = TrackNode::new(instrument, t.gain, t.pan, t.mute || (any_solo && !t.solo));
+            node.effects = crate::effects::chain(t, sample_rate);
+            node
         })
         .collect();
     (Graph::new(nodes), warnings)

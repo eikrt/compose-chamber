@@ -283,6 +283,25 @@ impl App {
         }
     }
 
+    /// Ask for a folder and write the piece into it as a project that carries its
+    /// SoundFonts.
+    fn export_bundle(&mut self) {
+        let dialog = pick(rfd::FileDialog::new().set_title("Export bundle (a folder is created)"), self.path.as_deref())
+            .set_file_name("bundle");
+        let Some(dir) = dialog.save_file() else { return };
+        // The open project keeps naming the fonts where they are.
+        if self.path.as_deref() == Some(&dir) {
+            self.status = "Export failed: that is the open project; choose another folder".into();
+            return;
+        }
+        let comp = self.doc.comp();
+        let states = self.audio.plugin_states(comp);
+        self.status = match crate::bundle::export(comp, self.audio.default_font(), &self.audio.pool, &states, &dir) {
+            Ok(bundle) => format!("Exported {}: {}", dir.display(), bundle.summary()),
+            Err(e) => format!("Export failed: {e:#}"),
+        };
+    }
+
     /// Ask for a folder and copy the bundles of the plugins the piece uses into it.
     fn export_plugins(&mut self) {
         if plugins::used(self.doc.comp()).is_empty() {
@@ -654,6 +673,9 @@ impl App {
                 }
                 if ui.button("Export WAV…").clicked() {
                     self.export_wav();
+                }
+                if ui.button("Export Bundle…").on_hover_text("Write the project into a folder of its own together with\nthe SoundFonts it plays, to open on another machine").clicked() {
+                    self.export_bundle();
                 }
                 if ui.button("Export Plugins…").on_hover_text("Copy the VST3 plugins the piece uses into a folder,\nto drop into ~/.vst3 on another machine").clicked() {
                     self.export_plugins();

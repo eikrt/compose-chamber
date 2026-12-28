@@ -1,6 +1,7 @@
 mod app;
 mod arrange;
 mod audio;
+mod bundle;
 mod cli;
 mod clips;
 mod config;

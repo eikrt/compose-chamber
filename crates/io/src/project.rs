@@ -1,11 +1,12 @@
-//! Project directory: `project.json`, with recorded sound in `audio/` and what the
-//! plugins want kept in `plugin-state/` beside it.
+//! Project directory: `project.json`, with recorded sound in `audio/`, what the
+//! plugins want kept in `plugin-state/` and, in a bundle, the SoundFonts in
+//! `soundfonts/` beside it.
 
 use anyhow::{Context, Result, bail};
-use cc_score::{Composition, Id};
+use cc_score::{Command, Composition, Id, Instrument};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 2: plugins as instruments and effects.
 pub const FORMAT_VERSION: u32 = 2;
@@ -16,6 +17,8 @@ pub const AUDIO_DIR: &str = "audio";
 /// named after the id of the track or effect the plugin is.
 pub const PLUGIN_STATE_DIR: &str = "plugin-state";
 const STATE_EXT: &str = "bin";
+/// Folder in the project directory holding the SoundFonts a bundle carries with it.
+pub const SOUNDFONT_DIR: &str = "soundfonts";
 
 #[derive(Serialize)]
 struct FileRef<'a> {
@@ -60,23 +63,48 @@ pub fn from_json(json: &str) -> Result<Composition> {
     Ok(comp)
 }
 
+/// The piece with the SoundFont of each track that has one put through `f`, which is
+/// given the track's own font (`None` for the default one).
+pub fn map_fonts(comp: &Composition, mut f: impl FnMut(Option<&Path>) -> Option<PathBuf>) -> Result<Composition> {
+    let mut out = comp.clone();
+    for track in comp.tracks() {
+        let Instrument::SoundFont { path, bank, program } = &track.instrument else { continue };
+        let mapped = f(path.as_deref());
+        if mapped != *path {
+            let instrument = Instrument::SoundFont { path: mapped, bank: *bank, program: *program };
+            let set = Command::SetTrack { track: track.id, name: None, instrument: Some(instrument), gain: None, pan: None, mute: None, solo: None };
+            out = set.apply(&out).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+    }
+    Ok(out)
+}
+
 /// Save into the project directory, creating it if needed. The file is written beside
 /// the old one and renamed over it, so a crash leaves one or the other intact.
+/// SoundFonts inside the directory are named from it, so that the project can be
+/// moved with them.
 pub fn save(dir: &Path, comp: &Composition) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let tmp = dir.join(format!("{PROJECT_FILE}.tmp"));
     let path = dir.join(PROJECT_FILE);
+    let comp = &map_fonts(comp, |font| {
+        let font = font?;
+        Some(if font.is_absolute() { font.strip_prefix(dir).unwrap_or(font) } else { font }.to_path_buf())
+    })?;
     std::fs::write(&tmp, to_json(comp)?).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
-/// Load from a project directory (or from the `project.json` inside it).
+/// Load from a project directory (or from the `project.json` inside it). SoundFonts
+/// named from the directory are looked for in it.
 pub fn load(path: &Path) -> Result<Composition> {
     let file = if path.is_dir() { path.join(PROJECT_FILE) } else { path.to_path_buf() };
+    let dir = file.parent().unwrap_or(Path::new(""));
     let json =
         std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-    from_json(&json).with_context(|| format!("loading {}", file.display()))
+    let comp = from_json(&json).with_context(|| format!("loading {}", file.display()))?;
+    map_fonts(&comp, |font| font.map(|f| if f.is_relative() { dir.join(f) } else { f.to_path_buf() }))
 }
 
 /// Write the states of a project's plugins, and remove those of plugins that are no

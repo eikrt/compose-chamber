@@ -19,6 +19,7 @@ Usage:
   compose-chamber play INPUT                   play through the default audio device
   compose-chamber convert INPUT OUTPUT         convert between project and MIDI file
   compose-chamber plugins                      look for VST3 plugins and list them
+  compose-chamber bundle INPUT FOLDER          write a project into FOLDER with its SoundFonts
   compose-chamber pack-plugins PROJECT FOLDER  copy the plugins a project uses into FOLDER
 
 INPUT is a project directory or a .mid file. For convert, OUTPUT ending in .mid
@@ -30,6 +31,9 @@ Options:
   --rate HZ        sample rate for render (default 48000)
   --format FMT     16, 24 or float for render (default 16)
   -h, --help       this text
+
+The folder bundle fills is a project that carries its SoundFonts, the default one
+too, and opens as it is on another machine.
 
 Plugins are looked for in $VST3_PATH, ~/.vst3, the Nix profiles and the system's
 lib/vst3 folders. The folder pack-plugins fills can be dropped into any of them
@@ -211,6 +215,28 @@ fn convert(input: &Path, output: &Path) -> Result<()> {
     crate::clips::save_all(&comp, output, &audio(&comp, input))
 }
 
+/// Write a project into a folder of its own, with the SoundFonts it plays.
+fn bundle(args: &Args, input: &Path, output: &Path) -> Result<()> {
+    let comp = load(input)?;
+    let default = fonts(args)?.default;
+    let slots = crate::audio::plugin_slots(&comp);
+    let states: Vec<_> = project_dir(input)
+        .map(|dir| project::load_plugin_states(&dir).into_iter().filter(|(id, _)| slots.contains(id)).collect())
+        .unwrap_or_default();
+    let bundle = crate::bundle::export(&comp, default.as_deref(), &audio(&comp, input), &states, output)?;
+    for name in &bundle.copied {
+        println!("copied   {name}");
+    }
+    for name in &bundle.present {
+        println!("present  {name}");
+    }
+    for problem in &bundle.problems {
+        eprintln!("warning: left out: {problem}");
+    }
+    println!("{}: {}", output.display(), bundle.summary());
+    Ok(())
+}
+
 /// Copy the bundles of the plugins a project uses into a folder.
 fn pack_plugins(input: &Path, output: &Path) -> Result<()> {
     let comp = load(input)?;
@@ -237,11 +263,12 @@ pub fn run(args: &Args) -> Result<bool> {
         (Some("play"), [_, input]) => play(args, input)?,
         (Some("convert"), [_, input, output]) => convert(input, output)?,
         (Some("plugins"), [_]) => list_plugins()?,
+        (Some("bundle"), [_, input, output]) => bundle(args, input, output)?,
         (Some("pack-plugins"), [_, input, output]) => pack_plugins(input, output)?,
         // What the scan runs for each bundle, so that one that crashes takes only
         // that process with it.
         (Some(scan::SCAN_COMMAND), [_, bundle]) => scan::scan_here(bundle)?,
-        (Some(cmd @ ("render" | "play" | "convert" | "pack-plugins")), _) => {
+        (Some(cmd @ ("render" | "play" | "convert" | "bundle" | "pack-plugins")), _) => {
             bail!("wrong number of arguments for {cmd}\n\n{USAGE}")
         }
         (_, [] | [_]) => return Ok(false),

@@ -75,6 +75,26 @@ fn project_directory_round_trips() {
 }
 
 #[test]
+fn soundfonts_inside_the_project_move_with_it() {
+    let root = std::env::temp_dir().join(format!("cc-io-fonts-{}", std::process::id()));
+    let (dir, moved) = (root.join("here"), root.join("there"));
+    let font = |path: std::path::PathBuf| Instrument::SoundFont { path: Some(path), bank: 0, program: 0 };
+    let piece = |dir: &std::path::Path| {
+        let tracks = [("in", dir.join("soundfonts/In.sf2")), ("out", "/elsewhere/Out.sf2".into())];
+        let cmds = tracks.into_iter().map(|(name, path)| Command::AddTrack { track: Track::new(name, font(path)), index: None }).collect();
+        Command::Batch { label: "setup".into(), commands: cmds }.apply(&Composition::default()).unwrap()
+    };
+    let c = piece(&dir);
+    project::save(&dir, &c).unwrap();
+    assert_eq!(project::load(&dir).unwrap(), c);
+    std::fs::rename(&dir, &moved).unwrap();
+    let fonts = |c: &Composition| c.tracks().iter().map(|t| t.instrument.clone()).collect::<Vec<_>>();
+    assert_eq!(fonts(&project::load(&moved).unwrap()), fonts(&piece(&moved)));
+    assert_eq!(fonts(&project::load(&moved.join(project::PROJECT_FILE)).unwrap()), fonts(&piece(&moved)));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn project_rejects_other_files() {
     assert!(project::from_json("{}").is_err());
     assert!(project::from_json(r#"{"format":"other","version":1}"#).is_err());

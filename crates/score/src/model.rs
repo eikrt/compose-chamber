@@ -144,6 +144,16 @@ impl AudioClip {
     }
 }
 
+fn is_zero(ticks: &Tick) -> bool {
+    *ticks == 0
+}
+
+/// How loud a fade is `t` of the way from silence (0) to full (1): a quarter of a
+/// sine wave, which keeps the power even where one sound fades into another.
+pub fn fade_curve(t: f32) -> f32 {
+    (t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin()
+}
+
 /// A stretch of notes or recorded sound on a track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
@@ -166,6 +176,12 @@ pub struct Segment {
     /// Recorded sound, on an audio track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioClip>,
+    /// How long recorded sound takes to come up from silence at the start of the
+    /// segment, and to die away to silence at its end (the end of its last pass).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade_in: Tick,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade_out: Tick,
     /// Sorted by `(start, pitch, id)`.
     pub(crate) notes: Arc<Vec<Note>>,
 }
@@ -181,6 +197,8 @@ impl Segment {
             link: None,
             free: false,
             audio: None,
+            fade_in: 0,
+            fade_out: 0,
             notes: Arc::new(Vec::new()),
         }
     }
@@ -211,6 +229,29 @@ impl Segment {
     /// End on the track, including repeats.
     pub fn end(&self) -> Tick {
         self.start + self.len * (self.repeats as Tick + 1)
+    }
+
+    /// Length on the track, all passes together.
+    pub fn span(&self) -> Tick {
+        self.len * (self.repeats as Tick + 1)
+    }
+
+    /// The fades in and out, neither longer than the segment.
+    pub fn fades(&self) -> (Tick, Tick) {
+        (self.fade_in.clamp(0, self.span()), self.fade_out.clamp(0, self.span()))
+    }
+
+    /// How loud the fades leave the sound `at` ticks after the segment's start.
+    pub fn fade_gain(&self, at: Tick) -> f32 {
+        let (fade_in, fade_out) = self.fades();
+        let mut gain = 1.0;
+        if at < fade_in {
+            gain *= fade_curve(at as f32 / fade_in as f32);
+        }
+        if at > self.span() - fade_out {
+            gain *= fade_curve((self.span() - at) as f32 / fade_out as f32);
+        }
+        gain
     }
 
     pub(crate) fn notes_mut(&mut self) -> &mut Vec<Note> {
@@ -277,6 +318,38 @@ impl Tuned {
     pub const RANGE: i8 = 36;
 }
 
+/// Which sides of a track's recorded sound are heard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Channels {
+    /// Each side as it was recorded.
+    #[default]
+    Stereo,
+    /// Both sides mixed, on both sides.
+    Mono,
+    /// The left side on both sides.
+    Left,
+    /// The right side on both sides.
+    Right,
+}
+
+impl Channels {
+    pub const ALL: [Channels; 4] = [Channels::Stereo, Channels::Mono, Channels::Left, Channels::Right];
+
+    pub fn is_stereo(&self) -> bool {
+        *self == Channels::Stereo
+    }
+
+    /// How much of the recorded left and right sides goes to each side of the track.
+    pub fn gains(self) -> (f32, f32) {
+        match self {
+            Channels::Stereo | Channels::Left => (1.0, 0.0),
+            Channels::Mono => (0.5, 0.5),
+            Channels::Right => (0.0, 1.0),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: Id,
@@ -291,6 +364,9 @@ pub struct Track {
     /// How the track's notes are swung when played.
     #[serde(default, skip_serializing_if = "Swing::is_straight")]
     pub swing: Swing,
+    /// Which sides of the recorded sound of an audio track are heard.
+    #[serde(default, skip_serializing_if = "Channels::is_stereo")]
+    pub channels: Channels,
     /// Effects after the instrument, in order.
     #[serde(default)]
     pub(crate) effects: Vec<Effect>,
@@ -311,6 +387,7 @@ impl Track {
             mute: false,
             solo: false,
             swing: Swing::default(),
+            channels: Channels::default(),
             effects: Vec::new(),
             tuned: Vec::new(),
             segments: Vec::new(),

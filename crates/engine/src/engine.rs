@@ -1,5 +1,6 @@
 use crate::playback::Playback;
 use crate::processor::{Processor, TimedEvent};
+use cc_score::Channels;
 use rtrb::{Consumer, Producer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -499,9 +500,33 @@ impl Engine {
                     let src = (c.offset + (a - c.start)) as usize;
                     let dst = (a - from) as usize;
                     let len = ((b - a) as usize).min(c.audio.frames().saturating_sub(src));
-                    for j in 0..len {
-                        tl[dst + j] += c.audio.left[src + j];
-                        tr[dst + j] += c.audio.right[src + j];
+                    let (left, right) = (&c.audio.left[src..src + len], &c.audio.right[src..src + len]);
+                    if c.fades_between(a, b) {
+                        let (gl, gr) = c.channels.gains();
+                        let stereo = c.channels == Channels::Stereo;
+                        for j in 0..len {
+                            let gain = c.fade_gain(a + j as u64);
+                            let (sl, sr) = if stereo {
+                                (left[j], right[j])
+                            } else {
+                                let s = left[j] * gl + right[j] * gr;
+                                (s, s)
+                            };
+                            tl[dst + j] += sl * gain;
+                            tr[dst + j] += sr * gain;
+                        }
+                    } else if c.channels == Channels::Stereo {
+                        for j in 0..len {
+                            tl[dst + j] += left[j];
+                            tr[dst + j] += right[j];
+                        }
+                    } else {
+                        let (gl, gr) = c.channels.gains();
+                        for j in 0..len {
+                            let s = left[j] * gl + right[j] * gr;
+                            tl[dst + j] += s;
+                            tr[dst + j] += s;
+                        }
                     }
                 }
             }

@@ -1,6 +1,6 @@
 use crate::clips::{AudioData, AudioPool};
 use crate::processor::Transport;
-use cc_score::{Composition, PPQ, Tick};
+use cc_score::{Channels, Composition, PPQ, Tick, fade_curve};
 use std::sync::Arc;
 
 /// One scheduled MIDI message.
@@ -25,6 +25,34 @@ pub struct PlayClip {
     pub offset: u64,
     /// At the engine's sample rate.
     pub audio: Arc<AudioData>,
+    /// Which sides of it are heard.
+    pub channels: Channels,
+    /// Frames of the composition between which it comes up from silence, and
+    /// between which it dies away. Empty where there is no fade.
+    pub fade_in: (u64, u64),
+    pub fade_out: (u64, u64),
+}
+
+impl PlayClip {
+    /// Whether a fade touches the frames from `from` up to `to`.
+    pub fn fades_between(&self, from: u64, to: u64) -> bool {
+        let touches = |(a, b): (u64, u64)| b > a && a < to && b > from;
+        touches(self.fade_in) || touches(self.fade_out)
+    }
+
+    /// How loud the fades leave it at a frame of the composition.
+    pub fn fade_gain(&self, frame: u64) -> f32 {
+        let mut gain = 1.0;
+        let (a, b) = self.fade_in;
+        if frame < b && b > a {
+            gain *= fade_curve(frame.saturating_sub(a) as f32 / (b - a) as f32);
+        }
+        let (a, b) = self.fade_out;
+        if frame >= a && b > a {
+            gain *= fade_curve(b.saturating_sub(frame) as f32 / (b - a) as f32);
+        }
+        gain
+    }
 }
 
 /// A metronome beat.
@@ -167,6 +195,10 @@ impl Playback {
                 };
                 let offset = (clip.offset.max(0.0) * sample_rate as f64).round() as u64;
                 let frames = (audio.frames() as u64).saturating_sub(offset);
+                let (fade_in, fade_out) = seg.fades();
+                let at = |tick: Tick| tick_to_frame(comp, tick, sample_rate);
+                let fade_in = (at(seg.start), at(seg.start + fade_in));
+                let fade_out = (at(seg.end() - fade_out), at(seg.end()));
                 for pass in 0..=seg.repeats as Tick {
                     let base = seg.start + pass * seg.len;
                     if base + seg.len <= 0 || frames == 0 {
@@ -177,7 +209,7 @@ impl Playback {
                     let start = tick_to_frame(comp, base, sample_rate);
                     let end = tick_to_frame(comp, base + seg.len, sample_rate).min(start + frames.saturating_sub(lead));
                     if end > start {
-                        playback.clips.push(PlayClip { track: ti, start, end, offset: offset + lead, audio: audio.clone() });
+                        playback.clips.push(PlayClip { track: ti, start, end, offset: offset + lead, audio: audio.clone(), channels: track.channels, fade_in, fade_out });
                     }
                 }
             }

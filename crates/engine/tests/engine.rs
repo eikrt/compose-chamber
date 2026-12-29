@@ -433,6 +433,69 @@ fn recorded_sound_is_resampled_split_and_reported_missing() {
     assert_eq!((playback.clips.len(), missing), (0, vec!["ramp.wav".to_string()]));
 }
 
+#[test]
+fn recorded_sound_fades_in_from_its_start_and_out_to_its_end() {
+    // A steady 0.5 over the segment's two passes, frames 24000..72000.
+    let mut seg = Segment::new("take", 960, 960).with_audio(AudioClip::new("flat.wav"));
+    seg.repeats = 1;
+    let comp = Command::AddTrack { track: Track::new("a", Instrument::Audio).with_segment(seg), index: None }
+        .apply(&Composition::default())
+        .unwrap();
+    let id = comp.tracks()[0].segments()[0].id;
+    let mut pool = AudioPool::new();
+    pool.insert("flat.wav", AudioData::from_interleaved(&vec![0.5; 30000], 1, 48000));
+    let mut left = |comp: &Composition| -> Vec<f32> {
+        let out = render::render(comp, Graph::new(vec![TrackNode::new(None, 1.0, 0.0, false)]), &mut pool, 48000, 0.0);
+        out.chunks(2).map(|f| f[0]).collect()
+    };
+    let plain = left(&comp);
+    // In over a quarter of the first pass, out over half of the last.
+    let faded = Command::SetFade { segment: id, fade_in: Some(240), fade_out: Some(480) }.apply(&comp).unwrap();
+    let got = left(&faded);
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+    assert_eq!(got[24000], 0.0);
+    near(got[27000], 0.5 * fade_curve(0.5));
+    assert!(got[24000..30000].windows(2).all(|w| w[0] <= w[1]));
+    // Between the fades it is as it was, the start of the second pass too.
+    assert_eq!(got[30000..60000], plain[30000..60000]);
+    near(got[66000], 0.5 * fade_curve(0.5));
+    assert!(got[60000..72000].windows(2).all(|w| w[0] >= w[1]));
+    near(got[71999], 0.0);
+
+    // A fade is no longer than its segment, and a split shares them out.
+    let long = Command::SetFade { segment: id, fade_in: Some(99999), fade_out: None }.apply(&faded).unwrap();
+    assert_eq!(long.segment(id).unwrap().fade_in, 1920);
+    let once = Command::SetSegment { segment: id, name: None, len: None, repeats: Some(0) }.apply(&faded).unwrap();
+    let split = Command::SplitSegment { segment: id, at: 960 + 600 }.apply(&once).unwrap();
+    let fades: Vec<(Tick, Tick)> = split.tracks()[0].segments().iter().map(|s| (s.fade_in, s.fade_out)).collect();
+    assert_eq!(fades, [(240, 0), (0, 360)]);
+}
+
+#[test]
+fn a_track_plays_one_side_of_its_recorded_sound_in_both_ears() {
+    // Sound on the left alone: 0.8 there, nothing on the right.
+    let seg = Segment::new("take", 0, 960).with_audio(AudioClip::new("left.wav"));
+    let comp = Command::AddTrack { track: Track::new("a", Instrument::Audio).with_segment(seg), index: None }
+        .apply(&Composition::default())
+        .unwrap();
+    let id = comp.tracks()[0].id;
+    let mut pool = AudioPool::new();
+    let samples: Vec<f32> = (0..1000).flat_map(|_| [0.8, 0.0]).collect();
+    pool.insert("left.wav", AudioData::from_interleaved(&samples, 2, 48000));
+    let mut heard = |channels: Channels| {
+        let comp = Command::SetChannels { track: id, channels }.apply(&comp).unwrap();
+        let out = render::render(&comp, Graph::new(vec![TrackNode::new(None, 1.0, 0.0, false)]), &mut pool, 48000, 0.0);
+        (out[200], out[201])
+    };
+    let near = |got: (f32, f32), want: (f32, f32)| {
+        assert!((got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6, "{got:?} vs {want:?}")
+    };
+    near(heard(Channels::Stereo), (0.8, 0.0));
+    near(heard(Channels::Mono), (0.4, 0.4));
+    near(heard(Channels::Left), (0.8, 0.8));
+    near(heard(Channels::Right), (0.0, 0.0));
+}
+
 /// Passes its input on with a click added on every note-on, all `late` frames
 /// after it arrives, and says so.
 /// Writes down where it was told the music is.

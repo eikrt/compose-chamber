@@ -17,10 +17,11 @@ use cc_engine::live::Take;
 use cc_engine::{AudioPool, FontCache, build_graph, frame_to_tick, render};
 use cc_io::wav::WavFormat;
 use cc_io::{midi, project};
-use cc_score::{AudioClip, Command, Composition, Id, Instrument, PPQ, Segment, Swing, Tick, TimeSig, Track};
+use cc_score::{AudioClip, Channels, Command, Composition, Id, Instrument, PPQ, Segment, Swing, Tick, TimeSig, Track};
 use eframe::egui::{self};
 use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText, Ui, ViewportCommand};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 /// Something that would discard the document, waiting for the user's say.
 #[derive(Clone, Copy, PartialEq)]
@@ -29,6 +30,28 @@ enum Pending {
     Open,
     Import,
     Quit,
+}
+
+/// Which of the system's file dialogs to show.
+enum Ask {
+    File,
+    Folder,
+    Save,
+}
+
+/// What an open file dialog was asked for.
+enum Picked {
+    /// Save the project there, then go on with what waited for the save.
+    SaveAs(Option<Pending>),
+    Open,
+    ImportMidi,
+    ImportAudio(Option<Id>),
+    ExportMidi,
+    ExportWav,
+    ExportBundle,
+    ExportPlugins,
+    DefaultFont,
+    TrackFont(Id),
 }
 
 /// Height of the mixer panel.
@@ -87,6 +110,11 @@ pub struct App {
     cursor: Tick,
     status: String,
     pending: Option<Pending>,
+    /// A file dialog that is open. It runs on a thread of its own, so that the
+    /// window keeps answering; the rest of the window waits for it.
+    dialog: Option<(Receiver<Option<PathBuf>>, Picked)>,
+    /// A SoundFont just chosen for a track, for the instrument picker to take up.
+    font_picked: Option<(Id, PathBuf)>,
     closing: bool,
     title: String,
 }
@@ -145,6 +173,8 @@ impl App {
             cursor: 0,
             status: String::new(),
             pending: None,
+            dialog: None,
+            font_picked: None,
             closing: false,
             title: String::new(),
         };
@@ -201,7 +231,10 @@ impl App {
     // ---- file actions ----
 
     fn save(&mut self) -> bool {
-        let Some(path) = self.path.clone() else { return self.save_as() };
+        let Some(path) = self.path.clone() else {
+            self.save_as(None);
+            return false;
+        };
         let saved = project::save(&path, self.doc.comp())
             .and_then(|()| clips::save_all(self.doc.comp(), &path, &self.audio.pool))
             .and_then(|()| project::save_plugin_states(&path, &self.audio.plugin_states(self.doc.comp())));
@@ -212,12 +245,97 @@ impl App {
         ok
     }
 
-    fn save_as(&mut self) -> bool {
+    /// Ask where to save the project; `then` is done once it is saved.
+    fn save_as(&mut self, then: Option<Pending>) {
         let dialog = pick(rfd::FileDialog::new().set_title("Save project as (a folder is created)"), self.path.as_deref())
             .set_file_name("untitled");
-        let Some(path) = dialog.save_file() else { return false };
-        self.path = Some(path);
-        self.save()
+        self.ask(dialog, Ask::Save, Picked::SaveAs(then));
+    }
+
+    /// Save, then do what waited for it. A project without a place is asked for one first.
+    fn save_then(&mut self, action: Pending) {
+        if self.path.is_none() {
+            self.save_as(Some(action));
+        } else if self.save() {
+            self.perform(action);
+        }
+    }
+
+    // ---- file dialogs ----
+
+    /// Show a file dialog without holding up the window: the answer is taken up
+    /// by `poll_dialog`.
+    fn ask(&mut self, dialog: rfd::FileDialog, ask: Ask, what: Picked) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let path = match ask {
+                Ask::File => dialog.pick_file(),
+                Ask::Folder => dialog.pick_folder(),
+                Ask::Save => dialog.save_file(),
+            };
+            let _ = tx.send(path);
+        });
+        self.dialog = Some((rx, what));
+    }
+
+    /// Act on the answer of the open file dialog, once there is one.
+    fn poll_dialog(&mut self) {
+        let Some((rx, _)) = &self.dialog else { return };
+        let path = match rx.try_recv() {
+            Ok(path) => path,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let Some((_, what)) = self.dialog.take() else { return };
+        let Some(path) = path else { return };
+        match what {
+            Picked::SaveAs(then) => {
+                self.path = Some(path);
+                if self.save() {
+                    if let Some(action) = then {
+                        self.perform(action);
+                    }
+                }
+            }
+            Picked::Open => match project::load(&path) {
+                Ok(comp) => {
+                    self.set_document(comp, Some(path));
+                    self.status = "Opened".into();
+                }
+                Err(e) => self.status = format!("Open failed: {e:#}"),
+            },
+            Picked::ImportMidi => match midi::import_file(&path) {
+                Ok(comp) => {
+                    self.set_document(comp, None);
+                    self.doc.dirty = true;
+                    self.status = format!("Imported {}", path.display());
+                }
+                Err(e) => self.status = format!("Import failed: {e:#}"),
+            },
+            Picked::ImportAudio(track) => self.import_audio_file(track, &path),
+            Picked::ExportMidi => {
+                let result = midi::export_file(self.doc.comp(), &path);
+                self.report(&format!("Exported {}", path.display()), result);
+            }
+            Picked::ExportWav => self.export_wav_to(&path),
+            Picked::ExportBundle => self.export_bundle_to(&path),
+            Picked::ExportPlugins => {
+                self.status = match plugins::export_pack(self.doc.comp(), self.audio.catalog(), &path) {
+                    Ok(pack) => format!("{} into {}", pack.summary(), path.display()),
+                    Err(e) => format!("Export failed: {e:#}"),
+                };
+            }
+            Picked::DefaultFont => {
+                self.config.soundfont = Some(path.clone());
+                self.audio.set_default_font(Some(path));
+                let result = self.config.save();
+                self.report("Default SoundFont set", result);
+            }
+            Picked::TrackFont(track) => self.font_picked = Some((track, path)),
+        }
     }
 
     /// Run an action that replaces the document, asking first if there are changes.
@@ -234,28 +352,11 @@ impl App {
             Pending::New => self.set_document(starter(), None),
             Pending::Open => {
                 let dialog = pick(rfd::FileDialog::new().set_title("Open project folder"), self.path.as_deref());
-                if let Some(dir) = dialog.pick_folder() {
-                    match project::load(&dir) {
-                        Ok(comp) => {
-                            self.set_document(comp, Some(dir));
-                            self.status = "Opened".into();
-                        }
-                        Err(e) => self.status = format!("Open failed: {e:#}"),
-                    }
-                }
+                self.ask(dialog, Ask::Folder, Picked::Open);
             }
             Pending::Import => {
                 let dialog = rfd::FileDialog::new().set_title("Import MIDI file").add_filter("MIDI", &["mid", "midi"]);
-                if let Some(file) = dialog.pick_file() {
-                    match midi::import_file(&file) {
-                        Ok(comp) => {
-                            self.set_document(comp, None);
-                            self.doc.dirty = true;
-                            self.status = format!("Imported {}", file.display());
-                        }
-                        Err(e) => self.status = format!("Import failed: {e:#}"),
-                    }
-                }
+                self.ask(dialog, Ask::File, Picked::ImportMidi);
             }
             Pending::Quit => self.closing = true,
         }
@@ -263,24 +364,23 @@ impl App {
 
     fn export_midi(&mut self) {
         let dialog = rfd::FileDialog::new().set_title("Export MIDI file").set_file_name("export.mid");
-        if let Some(file) = dialog.save_file() {
-            let result = midi::export_file(self.doc.comp(), &file);
-            self.report(&format!("Exported {}", file.display()), result);
-        }
+        self.ask(dialog, Ask::Save, Picked::ExportMidi);
     }
 
     fn export_wav(&mut self) {
         let dialog = rfd::FileDialog::new().set_title("Export WAV file").set_file_name("export.wav");
-        if let Some(file) = dialog.save_file() {
-            let comp = self.doc.comp().clone();
-            let mut fonts = FontCache::new(self.audio.default_font().map(Path::to_path_buf));
-            // Plugins render in instances of their own, set as the playing ones are.
-            let mut rack = self.audio.offline_plugins(&comp);
-            let (graph, _) = build_graph(&comp, 48000, &mut fonts, &mut rack);
-            let samples = render::render(&comp, graph, &mut self.audio.pool, 48000, 10.0);
-            let result = cc_io::wav::write(&file, &samples, 2, 48000, WavFormat::Pcm16);
-            self.report(&format!("Exported {}", file.display()), result);
-        }
+        self.ask(dialog, Ask::Save, Picked::ExportWav);
+    }
+
+    fn export_wav_to(&mut self, file: &Path) {
+        let comp = self.doc.comp().clone();
+        let mut fonts = FontCache::new(self.audio.default_font().map(Path::to_path_buf));
+        // Plugins render in instances of their own, set as the playing ones are.
+        let mut rack = self.audio.offline_plugins(&comp);
+        let (graph, _) = build_graph(&comp, 48000, &mut fonts, &mut rack);
+        let samples = render::render(&comp, graph, &mut self.audio.pool, 48000, 10.0);
+        let result = cc_io::wav::write(file, &samples, 2, 48000, WavFormat::Pcm16);
+        self.report(&format!("Exported {}", file.display()), result);
     }
 
     /// Ask for a folder and write the piece into it as a project that carries its
@@ -288,15 +388,18 @@ impl App {
     fn export_bundle(&mut self) {
         let dialog = pick(rfd::FileDialog::new().set_title("Export bundle (a folder is created)"), self.path.as_deref())
             .set_file_name("bundle");
-        let Some(dir) = dialog.save_file() else { return };
+        self.ask(dialog, Ask::Save, Picked::ExportBundle);
+    }
+
+    fn export_bundle_to(&mut self, dir: &Path) {
         // The open project keeps naming the fonts where they are.
-        if self.path.as_deref() == Some(&dir) {
+        if self.path.as_deref() == Some(dir) {
             self.status = "Export failed: that is the open project; choose another folder".into();
             return;
         }
         let comp = self.doc.comp();
         let states = self.audio.plugin_states(comp);
-        self.status = match crate::bundle::export(comp, self.audio.default_font(), &self.audio.pool, &states, &dir) {
+        self.status = match crate::bundle::export(comp, self.audio.default_font(), &self.audio.pool, &states, dir) {
             Ok(bundle) => format!("Exported {}: {}", dir.display(), bundle.summary()),
             Err(e) => format!("Export failed: {e:#}"),
         };
@@ -309,11 +412,7 @@ impl App {
             return;
         }
         let dialog = rfd::FileDialog::new().set_title("Export plugins into folder");
-        let Some(dir) = dialog.pick_folder() else { return };
-        self.status = match plugins::export_pack(self.doc.comp(), self.audio.catalog(), &dir) {
-            Ok(pack) => format!("{} into {}", pack.summary(), dir.display()),
-            Err(e) => format!("Export failed: {e:#}"),
-        };
+        self.ask(dialog, Ask::Folder, Picked::ExportPlugins);
     }
 
     // ---- recorded sound ----
@@ -353,8 +452,11 @@ impl App {
     /// Ask for a WAV file and put it at the play cursor.
     fn import_audio(&mut self, track: Option<Id>) {
         let dialog = rfd::FileDialog::new().set_title("Import audio file").add_filter("WAV", &["wav", "WAV", "wave"]);
-        let Some(file) = dialog.pick_file() else { return };
-        match clips::import(&file, &mut self.audio.pool) {
+        self.ask(dialog, Ask::File, Picked::ImportAudio(track));
+    }
+
+    fn import_audio_file(&mut self, track: Option<Id>, file: &Path) {
+        match clips::import(file, &mut self.audio.pool) {
             Ok(name) => {
                 if self.place_audio(track, name, self.cursor, "Import audio") {
                     self.status = format!("Imported {}", file.display());
@@ -437,12 +539,7 @@ impl App {
             rfd::FileDialog::new().set_title("Default SoundFont").add_filter("SoundFont", &["sf2", "SF2"]),
             self.config.soundfont.as_deref(),
         );
-        if let Some(file) = dialog.pick_file() {
-            self.config.soundfont = Some(file.clone());
-            self.audio.set_default_font(Some(file));
-            let result = self.config.save();
-            self.report("Default SoundFont set", result);
-        }
+        self.ask(dialog, Ask::File, Picked::DefaultFont);
     }
 
     // ---- transport ----
@@ -621,7 +718,7 @@ impl App {
             self.doc.undo();
         }
         if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
-            self.save_as();
+            self.save_as(None);
         }
         if hit(Modifiers::COMMAND, Key::S) {
             self.save();
@@ -665,7 +762,7 @@ impl App {
                     self.save();
                 }
                 if ui.button("Save As…").clicked() {
-                    self.save_as();
+                    self.save_as(None);
                 }
                 ui.separator();
                 if ui.button("Export MIDI…").clicked() {
@@ -1169,6 +1266,30 @@ impl App {
             if ui.button("Import…").on_hover_text("Put a WAV file on this track at the play cursor").clicked() {
                 self.import_audio(Some(track.id));
             }
+            let name = |c: Channels| match c {
+                Channels::Stereo => "Stereo",
+                Channels::Mono => "Mono",
+                Channels::Left => "Left",
+                Channels::Right => "Right",
+            };
+            let hint = |c: Channels| match c {
+                Channels::Stereo => "Each side as it was recorded",
+                Channels::Mono => "Both sides mixed, heard in both ears",
+                Channels::Left => "The left side only, heard in both ears: for a take with sound on the left alone",
+                Channels::Right => "The right side only, heard in both ears: for a take with sound on the right alone",
+            };
+            egui::ComboBox::from_id_salt(("channels", track.id))
+                .width(60.0)
+                .selected_text(name(track.channels))
+                .show_ui(ui, |ui| {
+                    for c in Channels::ALL {
+                        if ui.selectable_label(track.channels == c, name(c)).on_hover_text(hint(c)).clicked() && track.channels != c {
+                            self.doc.apply(Command::SetChannels { track: track.id, channels: c });
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Which sides of the recorded sound are heard");
             if armed {
                 // What is coming in.
                 let level = self.audio.input_level();
@@ -1207,6 +1328,10 @@ impl App {
         let mut new_plugin = None;
         // `Some(font)` once the user asks for another SoundFont; `Some(None)` is the default one.
         let mut new_font: Option<Option<PathBuf>> = None;
+        // The answer of the file dialog opened from here.
+        if let Some((_, file)) = self.font_picked.take_if(|(id, _)| *id == track.id) {
+            new_font = Some(Some(file));
+        }
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("instrument").width(160.0).selected_text(text).show_ui(ui, |ui| {
                 if plugin.is_some() {
@@ -1237,9 +1362,7 @@ impl App {
                             .add_filter("SoundFont", &["sf2", "SF2"]),
                         start,
                     );
-                    if let Some(file) = dialog.pick_file() {
-                        new_font = Some(Some(file));
-                    }
+                    self.ask(dialog, Ask::File, Picked::TrackFont(track.id));
                 }
                 if ui.add_enabled(path.is_some(), egui::Button::new("Use default SoundFont")).clicked() {
                     new_font = Some(None);
@@ -1323,9 +1446,7 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.button("Save").clicked() {
                     self.pending = None;
-                    if self.save() {
-                        self.perform(action);
-                    }
+                    self.save_then(action);
                 }
                 if ui.button("Discard").clicked() {
                     self.pending = None;
@@ -1357,7 +1478,15 @@ impl eframe::App for App {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
 
-        self.shortcuts(ui);
+        self.poll_dialog();
+        // While a file dialog is open the window is drawn but takes no orders.
+        let asking = self.dialog.is_some();
+        if asking {
+            ui.disable();
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            self.shortcuts(ui);
+        }
         self.audio.update_levels();
         let playing = self.audio.is_playing();
         if playing {
@@ -1411,7 +1540,11 @@ impl eframe::App for App {
                 View::Staff => self.staff.ui(ui, &mut self.doc, &mut self.roll, self.cursor as f64, playing, &mut events),
             }
         });
-        self.confirm(ui);
+        if !asking {
+            self.confirm(ui);
+        }
+        // An answer nobody took up is not kept for later.
+        self.font_picked = None;
 
         // The engine must know the document before it gets notes for it.
         self.audio.sync(self.doc.comp(), self.doc.revision);

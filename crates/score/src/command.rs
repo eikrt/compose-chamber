@@ -1,7 +1,7 @@
 //! Edit commands. Each is a pure function from one snapshot to the next.
 
 use crate::effect::Effect;
-use crate::model::{Composition, Id, Instrument, Note, Section, Segment, Track, Tuned};
+use crate::model::{Channels, Composition, Id, Instrument, Note, Section, Segment, Track, Tuned};
 use crate::quantize::Quantize;
 use crate::time::{Swing, Tick, TimeSig};
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,8 @@ pub enum Command {
     SetTuned { track: Id, key: u8, tuned: Option<(u8, i8)> },
     /// Swing a track's notes, or play them straight again (`Swing::default()`).
     SetSwing { track: Id, swing: Swing },
+    /// Choose which sides of a track's recorded sound are heard.
+    SetChannels { track: Id, channels: Channels },
     /// Gain on the mix of all tracks.
     SetMaster { gain: f32 },
     /// Replace the form of the piece. A section that is kept (same id) takes the
@@ -80,6 +82,9 @@ pub enum Command {
     SetLink { segment: Id, link: Option<Id> },
     /// Cut a segment loose from the form, or let the form place it again.
     SetFree { segment: Id, free: bool },
+    /// How long a segment's recorded sound fades in from its start and out to its
+    /// end, in ticks. Each is kept within the segment.
+    SetFade { segment: Id, fade_in: Option<Tick>, fade_out: Option<Tick> },
     /// Split at an absolute tick inside the first pass. Repeats are dropped.
     SplitSegment { segment: Id, at: Tick },
     /// Merge `second` into `first` (same track). Repeats are dropped.
@@ -156,6 +161,7 @@ impl Command {
             Command::SetTuned { tuned: Some(_), .. } => "Tune drum",
             Command::SetTuned { tuned: None, .. } => "Remove tuned drum",
             Command::SetSwing { .. } => "Change swing",
+            Command::SetChannels { .. } => "Change channels",
             Command::SetMaster { .. } => "Change master volume",
             Command::SetStructure { .. } => "Change structure",
             Command::AddSegment { .. } => "Add segment",
@@ -166,6 +172,9 @@ impl Command {
             Command::SetLink { link: None, .. } => "Unlink segment",
             Command::SetFree { free: true, .. } => "Unlink segment",
             Command::SetFree { free: false, .. } => "Relink segment",
+            Command::SetFade { fade_out: None, .. } => "Change fade in",
+            Command::SetFade { fade_in: None, .. } => "Change fade out",
+            Command::SetFade { .. } => "Change fades",
             Command::SplitSegment { .. } => "Split segment",
             Command::JoinSegments { .. } => "Join segments",
             Command::AddNotes { .. } => "Add notes",
@@ -271,6 +280,10 @@ impl Command {
                 let t = c.track_mut(*track)?;
                 t.swing = *swing;
                 t.swing.sanitize();
+            }
+
+            Command::SetChannels { track, channels } => {
+                c.track_mut(*track)?.channels = *channels;
             }
 
             Command::AddEffect { track, effect, index } => {
@@ -419,6 +432,15 @@ impl Command {
             Command::SetFree { segment, free } => {
                 c.segment_mut(*segment)?.free = *free;
             }
+            Command::SetFade { segment, fade_in, fade_out } => {
+                let s = c.segment_mut(*segment)?;
+                if let Some(v) = fade_in {
+                    s.fade_in = (*v).clamp(0, s.span());
+                }
+                if let Some(v) = fade_out {
+                    s.fade_out = (*v).clamp(0, s.span());
+                }
+            }
             Command::SplitSegment { segment, at } => {
                 let (ti, seg) = c.take_segment(*segment)?;
                 let offset = at - seg.start;
@@ -433,7 +455,11 @@ impl Command {
                     a.offset += c.tempo.tick_to_secs(*at) - c.tempo.tick_to_secs(seg.start);
                     a
                 });
+                // The head keeps the way in, the tail the way out.
+                tail.fade_out = seg.fade_out.min(tail.len);
+                head.fade_out = 0;
                 head.len = offset;
+                head.fade_in = head.fade_in.min(offset);
                 head.repeats = 0;
                 // The halves are no longer what the linked segments are.
                 head.link = None;

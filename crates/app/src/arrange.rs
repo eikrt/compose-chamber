@@ -13,6 +13,8 @@ const RULER_H: f32 = 22.0;
 const BAND_H: f32 = 22.0;
 const LANE_H: f32 = 64.0;
 const EDGE: f32 = 7.0;
+/// Side of the square handles of a segment's fades.
+const HANDLE: f32 = 9.0;
 /// Thickness of the scroll bars along the bottom and the right.
 pub(crate) const BAR_W: f32 = 14.0;
 
@@ -49,6 +51,8 @@ enum Drag {
     /// `grab` is how far into the segment it was taken hold of.
     Move { segment: Id, grab: Tick, last: (Tick, usize) },
     Resize { segment: Id, last: Tick },
+    /// A fade's handle, taken hold of with the pointer at the x `from`.
+    Fade { segment: Id, out: bool, from: f32, last: Tick },
 }
 
 /// Where the last frame drew the lanes.
@@ -80,6 +84,36 @@ impl Geom {
     pub fn block(&self, track: usize, start: Tick, len: Tick) -> Rect {
         let top = self.lane_top(track);
         Rect::from_min_max(pos2(self.x(start), top + 3.0), pos2(self.x(start + len), top + LANE_H - 3.0))
+    }
+}
+
+/// The handles of the fades of a segment of recorded sound: squares in the upper
+/// corners of its block, the fade in's first. Each sits where its fade meets the
+/// sound at full level, so with no fade it is in the corner itself.
+fn fade_handles(g: &Geom, track: usize, seg: &Segment) -> Option<[Rect; 2]> {
+    seg.audio.as_ref()?;
+    let (left, right) = (g.x(seg.start), g.x(seg.end()));
+    if right - left < 3.0 * HANDLE {
+        return None;
+    }
+    let (fade_in, fade_out) = seg.fades();
+    let square = |x: f32| Rect::from_min_size(pos2(x.clamp(left, right - HANDLE), g.lane_top(track) + 3.0), Vec2::splat(HANDLE));
+    Some([square(g.x(seg.start + fade_in) - HANDLE / 2.0), square(g.x(seg.end() - fade_out) - HANDLE / 2.0)])
+}
+
+/// The fade handle of a segment at a point, if any: false for the fade in, true for
+/// the fade out.
+fn fade_handle_at(g: &Geom, track: usize, seg: &Segment, p: Pos2) -> Option<bool> {
+    let handles = fade_handles(g, track, seg)?;
+    let on = handles.map(|h| h.expand(2.0).contains(p));
+    let off = handles.map(|h| (p.x - h.center().x).abs());
+    match on {
+        // Where the two are on top of each other, each is taken from its own side.
+        [true, true] if off[0] == off[1] => Some(p.x >= handles[0].center().x),
+        [true, true] => Some(off[1] < off[0]),
+        [true, false] => Some(false),
+        [false, true] => Some(true),
+        _ => None,
     }
 }
 
@@ -288,6 +322,7 @@ pub fn duplicate(doc: &mut Doc, segment: Id) -> Option<Id> {
     let mut copy = Segment::new(seg.name.clone(), seg.end(), seg.len).with_notes(notes);
     copy.repeats = seg.repeats;
     copy.audio = seg.audio.clone();
+    (copy.fade_in, copy.fade_out) = (seg.fade_in, seg.fade_out);
     let id = comp.next_id();
     let track = comp.tracks()[track].id;
     let cmd = Command::AddSegment { track, segment: copy };
@@ -306,7 +341,8 @@ pub fn join_next(doc: &mut Doc, segment: Id) -> bool {
 
 impl Arrange {
     /// Start a copy stretch: from now the segment repeats as far as the pointer is,
-    /// in whole passes, until a click settles it or Escape gives it up.
+    /// in whole passes, until a click (or the end of a drag) settles it or Escape
+    /// gives it up.
     pub fn copy_stretch(&mut self, doc: &mut Doc, segment: Id) {
         doc.begin_gesture();
         self.stretch = Some(segment);
@@ -402,10 +438,23 @@ impl Arrange {
             lane_painter.vline(block.left(), lanes.y_range(), Stroke::new(1.5, color.gamma_multiply(0.7)));
             lane_painter.vline(g.x(span.end), lanes.y_range(), Stroke::new(1.5, color.gamma_multiply(0.7)));
         }
+        // The first segment of each linked group. The others are copies of it, and
+        // look like the later passes of a repeated segment: the same music again.
+        let mut firsts: std::collections::HashMap<Id, (Tick, Id)> = std::collections::HashMap::new();
+        for seg in tracks.iter().flat_map(|t| t.segments()) {
+            if let Some(link) = seg.link {
+                let at = firsts.entry(link).or_insert((seg.start, seg.id));
+                if (seg.start, seg.id.0) < (at.0, at.1.0) {
+                    *at = (seg.start, seg.id);
+                }
+            }
+        }
         for (ti, track) in tracks.iter().enumerate() {
             let color = lane_color(ti);
             for seg in track.segments() {
+                let linked_copy = seg.link.is_some_and(|link| firsts.get(&link).is_some_and(|(_, first)| *first != seg.id));
                 for pass in 0..=seg.repeats as Tick {
+                    let copy = linked_copy || pass > 0;
                     let block = g.block(ti, seg.start + pass * seg.len, seg.len);
                     if block.right() < lanes.left() {
                         continue;
@@ -414,7 +463,7 @@ impl Arrange {
                         break;
                     }
                     let selected = roll.segment == Some(seg.id);
-                    let fill = color.gamma_multiply(if pass > 0 { 0.3 } else if selected { 0.95 } else { 0.65 });
+                    let fill = color.gamma_multiply(if copy { 0.3 } else if selected { 0.95 } else { 0.65 });
                     lane_painter.rect_filled(block, 4.0, fill);
                     if selected && pass == 0 {
                         lane_painter.rect_stroke(block, 4.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
@@ -424,7 +473,7 @@ impl Arrange {
                     let (lo, hi) = notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
                     let span = (hi.saturating_sub(lo)).max(11) as f32;
                     let inner = block.shrink2(vec2(0.0, 15.0)).translate(vec2(0.0, 6.0));
-                    let ink = if pass > 0 { Color32::from_black_alpha(70) } else { Color32::from_black_alpha(150) };
+                    let ink = if copy { Color32::from_black_alpha(70) } else { Color32::from_black_alpha(150) };
                     if let Some(clip) = &seg.audio {
                         // The sound's outline, a column a pixel.
                         let clipped = lane_painter.with_clip_rect(block.intersect(lanes));
@@ -439,7 +488,8 @@ impl Arrange {
                                 while x < block.right().min(lanes.right()) {
                                     let next = secs(x + 1.0);
                                     if let Some(peak) = wave.peak(t, next) {
-                                        let half = (peak.min(1.0) * inner.height() / 2.0).max(0.5);
+                                        let gain = seg.fade_gain(g.tick(x) - seg.start);
+                                        let half = (peak.min(1.0) * gain * inner.height() / 2.0).max(0.5);
                                         clipped.vline(x + 0.5, mid - half..=mid + half, Stroke::new(1.0, ink));
                                     }
                                     (x, t) = (x + 1.0, next);
@@ -456,8 +506,9 @@ impl Arrange {
                         let x1 = g.x(seg.start + pass * seg.len + n.end().min(seg.len)).max(x0 + 1.5);
                         lane_painter.with_clip_rect(block.intersect(lanes)).hline(x0..=x1, y, Stroke::new(1.5, ink));
                     }
-                    if pass == 0 && seg.link.is_some() {
-                        // Two rings in the corner: this segment is linked to others.
+                    if !copy && (seg.link.is_some() || seg.repeats > 0) {
+                        // Two rings in the corner: this music is heard again, in the
+                        // dimmed passes and linked copies after it.
                         let clipped = lane_painter.with_clip_rect(block.intersect(lanes));
                         let at = block.right_top() + vec2(-15.0, 9.0);
                         for dx in [0.0, 5.0] {
@@ -479,6 +530,50 @@ impl Arrange {
                             at.x = tag.right() + 2.0;
                         }
                     }
+                }
+                // The fades: what they take away is shaded, under a line that is the
+                // level. Their handles show while the pointer is on the segment.
+                let Some(handles) = fade_handles(&g, ti, seg) else { continue };
+                let whole = g.block(ti, seg.start, seg.span());
+                let (fade_in, fade_out) = seg.fades();
+                for (from, to) in [(seg.start, seg.start + fade_in), (seg.end() - fade_out, seg.end())] {
+                    let (x0, x1) = (g.x(from).max(lanes.left()).floor(), g.x(to).min(lanes.right()));
+                    if to == from || x1 <= x0 {
+                        continue;
+                    }
+                    let level = |x: f32| whole.bottom() - seg.fade_gain(g.tick(x) - seg.start) * whole.height();
+                    let mut line = Vec::new();
+                    let mut x = x0;
+                    while x <= x1 {
+                        lane_painter.vline(x + 0.5, whole.top()..=level(x + 0.5), Stroke::new(1.0, Color32::from_black_alpha(70)));
+                        line.push(pos2(x + 0.5, level(x + 0.5)));
+                        x += 1.0;
+                    }
+                    lane_painter.add(egui::Shape::line(line, Stroke::new(1.0, Color32::from_white_alpha(170))));
+                }
+                let held = match self.drag {
+                    Some(Drag::Fade { segment, out, .. }) if segment == seg.id => Some(out),
+                    _ => None,
+                };
+                let over = self.drag.is_none() && response.hovered() && pointer.is_some_and(|p| lanes.contains(p) && whole.contains(p));
+                if over || held.is_some() {
+                    for (out, handle) in handles.into_iter().enumerate() {
+                        let lit = held == Some(out == 1) || (over && pointer.and_then(|p| fade_handle_at(&g, ti, seg, p)) == Some(out == 1));
+                        lane_painter.rect_filled(handle, 2.0, if lit { Color32::WHITE } else { Color32::from_gray(215) });
+                        lane_painter.rect_stroke(handle, 2.0, Stroke::new(1.0, Color32::from_gray(15)), StrokeKind::Inside);
+                    }
+                }
+                if let Some(out) = held {
+                    // How long the fade being pulled is, beside its handle.
+                    let (from, to) = if out { (seg.end() - fade_out, seg.end()) } else { (seg.start, seg.start + fade_in) };
+                    let secs = comp.tempo().tick_to_secs(to) - comp.tempo().tick_to_secs(from);
+                    let handle = handles[out as usize];
+                    let (at, align) = if out { (handle.left_bottom() + vec2(-3.0, 2.0), Align2::RIGHT_TOP) } else { (handle.right_bottom() + vec2(3.0, 2.0), Align2::LEFT_TOP) };
+                    let text = format!("Fade {} {secs:.2} s", if out { "out" } else { "in" });
+                    let text = lane_painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
+                    let at = align.anchor_size(at, text.size()).min;
+                    lane_painter.rect_filled(Rect::from_min_size(at, text.size()).expand(2.0), 3.0, Color32::from_black_alpha(190));
+                    lane_painter.galley(at, text, Color32::WHITE);
                 }
             }
         }
@@ -517,16 +612,28 @@ impl Arrange {
                 block.contains(p).then(|| (seg.clone(), p.x >= block.right() - EDGE.min(block.width() / 3.0)))
             })
         };
+        // The fade handle under a point: its segment, and whether it is the fade out's.
+        let fade_hit = |p: Pos2| {
+            if !lanes.contains(p) {
+                return None;
+            }
+            let ti = g.lane_at(p.y);
+            tracks.get(ti)?.segments().iter().rev().find_map(|seg| Some((seg.clone(), fade_handle_at(&g, ti, seg, p)?)))
+        };
         let (pressed, down, fine) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers.shift));
         let fine = fine.then_some(if roll.snap > 1 { roll.snap } else { 1 });
-        if let Some((_, edge)) = pointer.filter(|_| response.hovered() && self.drag.is_none()).and_then(hit) {
-            ui.ctx().set_cursor_icon(if edge { CursorIcon::ResizeHorizontal } else { CursorIcon::Grab });
+        if let Some(p) = pointer.filter(|_| response.hovered() && self.drag.is_none()) {
+            if fade_hit(p).is_some() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            } else if let Some((_, edge)) = hit(p) {
+                ui.ctx().set_cursor_icon(if edge { CursorIcon::ResizeHorizontal } else { CursorIcon::Grab });
+            }
         }
 
         // A copy stretch has the pointer until it is settled.
         let mut pressed = pressed;
         if let Some(id) = self.stretch {
-            let (cancel, hover) = ui.input(|i| (i.key_pressed(egui::Key::Escape) || i.pointer.secondary_pressed(), i.pointer.hover_pos()));
+            let (cancel, hover, released) = ui.input(|i| (i.key_pressed(egui::Key::Escape) || i.pointer.secondary_pressed(), i.pointer.latest_pos(), i.pointer.primary_released()));
             match doc.base().segment(id).cloned() {
                 Some(seg) if !cancel => {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
@@ -536,10 +643,12 @@ impl Arrange {
                             doc.gesture(&Command::SetSegment { segment: id, name: None, len: None, repeats: Some(passes - 1) });
                         }
                     }
-                    if pressed {
+                    // Letting go settles it: after a click, or after pulling the end
+                    // along with the button held.
+                    pressed = false;
+                    if released {
                         doc.end_gesture();
                         self.stretch = None;
-                        pressed = false;
                     }
                 }
                 _ => {
@@ -551,7 +660,12 @@ impl Arrange {
 
         if pressed && response.hovered() {
             if let Some(p) = pointer {
-                if let Some((seg, edge)) = hit(p) {
+                if let Some((seg, out)) = fade_hit(p) {
+                    roll.open(Some(seg.id));
+                    doc.begin_gesture();
+                    let (fade_in, fade_out) = seg.fades();
+                    self.drag = Some(Drag::Fade { segment: seg.id, out, from: p.x, last: if out { fade_out } else { fade_in } });
+                } else if let Some((seg, edge)) = hit(p) {
                     roll.open(Some(seg.id));
                     doc.begin_gesture();
                     self.drag = Some(if edge {
@@ -596,6 +710,20 @@ impl Arrange {
                         *last = (start, lane);
                         let track = tracks.get(lane).map(|t| t.id);
                         doc.gesture(&Command::MoveSegment { segment: *segment, start, track });
+                    }
+                }
+                Drag::Fade { segment, out, from, last } => {
+                    if let Some(seg) = doc.base().segment(*segment) {
+                        // As far as the pointer has gone, whatever the grid: a fade is
+                        // a matter of the ear, not of the bar.
+                        let pulled = ((p.x - *from) as f64 / g.px_per_tick).round() as Tick;
+                        let (fade_in, fade_out) = seg.fades();
+                        let fade = if *out { fade_out - pulled } else { fade_in + pulled }.clamp(0, seg.span());
+                        if fade != *last {
+                            *last = fade;
+                            let (out, segment) = (*out, *segment);
+                            doc.gesture(&Command::SetFade { segment, fade_in: (!out).then_some(fade), fade_out: out.then_some(fade) });
+                        }
                     }
                 }
                 Drag::Resize { segment, last } => {
@@ -679,13 +807,16 @@ impl Arrange {
                 if ui.button("Split at cursor").clicked() {
                     split(doc, id, cursor as Tick);
                 }
-                if ui.button("Copy stretch").on_hover_text("Loop it: pull its end as far as it should repeat, then click. Escape gives it up").clicked() {
+                if ui.button("Copy stretch").on_hover_text("Loop it: move or drag the pointer as far as it should repeat, then click or let go. Escape gives it up").clicked() {
                     self.copy_stretch(doc, id);
                 }
                 if ui.button("Duplicate").clicked() {
                     if let Some(copy) = duplicate(doc, id) {
                         roll.open(Some(copy));
                     }
+                }
+                if comp.segment(id).is_some_and(|s| s.fades() != (0, 0)) && ui.button("Remove fades").clicked() {
+                    doc.apply(Command::SetFade { segment: id, fade_in: Some(0), fade_out: Some(0) });
                 }
                 if ui.button("Join with next").clicked() {
                     join_next(doc, id);
@@ -823,6 +954,40 @@ mod tests {
     }
 
     #[test]
+    fn the_upper_corners_of_recorded_sound_pull_its_fades() {
+        let mut rig = Rig::new();
+        let track = rig.doc.comp().tracks()[1].id;
+        let id = rig.doc.comp().next_id();
+        let take = Segment::new("take", BAR, 4 * BAR).with_audio(cc_score::AudioClip::new("take.wav"));
+        assert!(rig.doc.apply(Command::AddSegment { track, segment: take }));
+        rig.frame(vec![]);
+        let fades = |rig: &Rig| rig.doc.comp().segment(id).unwrap().fades();
+        let near = |got: Tick, want: Tick| assert!((got - want).abs() <= 40, "{got} vs {want}");
+        let top = rig.view.geom.unwrap().lane_top(1) + 3.0 + HANDLE / 2.0;
+        // The left corner, pulled a bar into the block.
+        let corner = pos2(rig.at(1, BAR).x + 3.0, top);
+        rig.drag(corner, corner + vec2(rig.at(1, 2 * BAR).x - rig.at(1, BAR).x, 20.0));
+        near(fades(&rig).0, BAR);
+        assert_eq!(fades(&rig).1, 0);
+        // The right corner, pulled half a bar back; then the fade in's handle is
+        // where that fade ends, and goes back past the corner to nothing.
+        let corner = pos2(rig.at(1, 5 * BAR).x - 3.0, top);
+        rig.drag(corner, corner - vec2(rig.at(1, BAR).x - rig.at(1, BAR / 2).x, 0.0));
+        near(fades(&rig).1, BAR / 2);
+        near(fades(&rig).0, BAR);
+        let handle = pos2(rig.at(1, 2 * BAR).x, top);
+        rig.drag(handle, handle - vec2(400.0, 0.0));
+        assert_eq!(fades(&rig).0, 0);
+        // The segment stayed where and as long as it was; each pull is one step.
+        assert_eq!(rig.segments(), [(0, 0, 2 * BAR), (1, BAR, 4 * BAR)]);
+        assert_eq!(rig.undo_steps(), 4);
+        // Notes have no fades to take hold of: their corner moves the segment.
+        let corner = pos2(rig.at(0, 0).x + 3.0, rig.view.geom.unwrap().lane_top(0) + 3.0 + HANDLE / 2.0);
+        rig.drag(corner, corner + vec2(rig.at(0, BAR).x - rig.at(0, 0).x, 0.0));
+        assert_eq!(rig.segments()[0], (0, BAR, 2 * BAR));
+    }
+
+    #[test]
     fn a_copy_stretch_repeats_the_segment_as_far_as_the_pointer() {
         let mut rig = Rig::new();
         let id = rig.doc.comp().tracks()[0].segments()[0].id;
@@ -838,6 +1003,16 @@ mod tests {
         assert_eq!(rig.doc.comp().segment(id).unwrap().repeats, 3);
         assert_eq!(rig.segments(), [(0, 0, 2 * BAR)]);
         assert_eq!(rig.undo_steps(), 1);
+        // The end can as well be dragged out: it follows until the button is let go.
+        rig.view.copy_stretch(&mut rig.doc, id);
+        rig.drag(rig.at(0, 8 * BAR) - vec2(2.0, 0.0), rig.at(0, 12 * BAR + 100));
+        assert_eq!(rig.doc.comp().segment(id).unwrap().repeats, 5);
+        assert!(rig.view.stretch.is_none() && rig.view.drag.is_none());
+        assert_eq!(rig.segments(), [(0, 0, 2 * BAR)]);
+        assert_eq!(rig.undo_steps(), 2);
+        assert!(rig.doc.apply(Command::SetSegment { segment: id, name: None, len: None, repeats: Some(3) }));
+        rig.doc.undo();
+        rig.doc.undo();
         // Escape puts it back as it was.
         rig.view.copy_stretch(&mut rig.doc, id);
         rig.frame(vec![Event::PointerMoved(rig.at(0, 12 * BAR))]);

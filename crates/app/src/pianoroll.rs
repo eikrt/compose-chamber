@@ -51,7 +51,8 @@ enum Drag {
     Draw { start: Tick, pitch: u8, press_x: f32, stretched: bool },
     Move { grab_tick: f64, grab_pitch: i32, grabbed: Note, originals: Vec<Note>, copy: bool, last: (Tick, i32) },
     Resize { grabbed: Note, originals: Vec<Note> },
-    Band { from: (f64, f32), keep: HashSet<Id> },
+    /// Rubber band from `from` (tick, y in the roll); `live` once the pointer has left `press`.
+    Band { from: (f64, f32), keep: HashSet<Id>, press: Pos2, live: bool },
     Velocity { changed: HashMap<Id, u8>, last_x: f32 },
     Scrub,
     Keys { pitch: u8 },
@@ -648,9 +649,11 @@ impl PianoRoll {
     ) {
         if let Some((note, edge)) = self.hit(g, seg, pos) {
             if mods.shift {
+                // A click toggles the note; a drag from here is a rubber band.
                 if !self.selection.remove(&note.id) {
                     self.selection.insert(note.id);
                 }
+                self.start_band(g, pos, true);
                 return;
             }
             if !self.selection.contains(&note.id) {
@@ -674,12 +677,13 @@ impl PianoRoll {
             });
             return;
         }
+        // Shift and a drag is a rubber band whatever the tool.
+        if mods.shift || self.tool == Tool::Select {
+            self.start_band(g, pos, mods.shift);
+            return;
+        }
         match self.tool {
-            Tool::Select => {
-                let keep = if mods.shift { self.selection.clone() } else { HashSet::new() };
-                self.selection = keep.clone();
-                self.drag = Some(Drag::Band { from: (g.tick(pos.x), pos.y - g.y(0)), keep });
-            }
+            Tool::Select => {}
             Tool::Draw => {
                 let abs = snap_tick(doc.comp(), g.tick(pos.x).floor() as Tick, grid, true);
                 let start = abs - seg.start;
@@ -701,6 +705,14 @@ impl PianoRoll {
                 }
             }
         }
+    }
+
+    /// Begin a rubber band at `pos`, adding to the selection or replacing it.
+    fn start_band(&mut self, g: &Geom, pos: Pos2, add: bool) {
+        if !add {
+            self.selection.clear();
+        }
+        self.drag = Some(Drag::Band { from: (g.tick(pos.x), pos.y - g.y(0)), keep: self.selection.clone(), press: pos, live: false });
     }
 
     fn drag_update(&mut self, doc: &mut Doc, g: &Geom, seg_id: Id, pos: Pos2, grid: Tick, out: &mut Vec<RollEvent>) {
@@ -782,7 +794,12 @@ impl PianoRoll {
                 let cmd = Self::growing(doc.base(), seg_id, Command::ChangeNotes { segment: seg_id, notes });
                 doc.gesture(&Command::Batch { label: "Resize notes".into(), commands: vec![cmd] });
             }
-            Some(Drag::Band { from, keep }) => {
+            Some(Drag::Band { from, keep, press, live }) => {
+                // Until the pointer has really moved this is a click, which selects nothing more.
+                if !*live && (pos - *press).length() < 4.0 {
+                    return;
+                }
+                *live = true;
                 let (t0, t1) = (from.0.min(g.tick(pos.x)), from.0.max(g.tick(pos.x)));
                 let y_now = pos.y - g.y(0);
                 let (y0, y1) = (from.1.min(y_now), from.1.max(y_now));
@@ -1173,6 +1190,28 @@ mod tests {
         rig.release(a);
         assert_eq!(rig.undo_steps(), 2);
         assert_eq!(rig.notes(), vec![(960, 480, 64, 90), (1920, 480, 68, 80)]);
+    }
+
+    #[test]
+    fn shift_drag_is_a_rubber_band_in_the_draw_tool() {
+        let mut rig = Rig::new(vec![Note::new(0, 960, 60, 90), Note::new(960, 960, 64, 80), Note::new(3840, 960, 72, 80)]);
+        assert_eq!(rig.roll.tool, Tool::Draw);
+        rig.mods = Modifiers::SHIFT;
+        // From empty space over the first two notes: selects them, draws nothing.
+        let (a, b) = (rig.at(2400, 70), rig.at(100, 58));
+        rig.drag(a, b);
+        assert_eq!(rig.roll.selection.len(), 2);
+        assert_eq!(rig.notes().len(), 3);
+        assert_eq!(rig.undo_steps(), 0);
+        // A second band adds to the selection, even when it starts on a note.
+        let (a, b) = (rig.at(4000, 72), rig.at(4400, 74));
+        rig.drag(a, b);
+        assert_eq!(rig.roll.selection.len(), 3);
+        // A shift-click on a note still toggles it.
+        let p = rig.at(4000, 72);
+        rig.click(p);
+        assert_eq!(rig.roll.selection.len(), 2);
+        assert_eq!(rig.undo_steps(), 0);
     }
 
     #[test]

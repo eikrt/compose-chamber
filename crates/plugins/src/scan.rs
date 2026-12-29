@@ -71,6 +71,8 @@ pub fn scan_here(bundle: &Path) -> Result<()> {
 
 /// Look into a bundle by running `program scan-plugin BUNDLE`.
 pub fn scan_bundle(program: &Path, bundle: &Path) -> Result<Vec<PluginInfo>> {
+    // The child's own complaint is not heard, so say this one here.
+    crate::module::refuse_windows(bundle)?;
     let mut child = Command::new(program)
         .arg(SCAN_COMMAND)
         .arg(bundle)
@@ -147,14 +149,17 @@ impl Catalog {
     }
 
     /// Bring the catalogue up to date with the bundles under `dirs`: bundles that are
-    /// gone are dropped, new and changed ones are looked into with `program`.
+    /// gone are dropped, new and changed ones are looked into with `program`, and so
+    /// are those that could not be looked into before.
     /// Returns how many were looked into.
     pub fn refresh(&mut self, program: &Path, dirs: &[PathBuf]) -> usize {
         let mut scanned = 0;
         let mut entries = Vec::new();
         for path in bundles(dirs) {
             let modified = modified(&path);
-            if let Some(known) = self.entries.iter().find(|e| e.path == path && e.modified == modified) {
+            // A bundle that failed is tried again: what it lacked (a system library,
+            // a bridge) may be there now though the bundle itself is unchanged.
+            if let Some(known) = self.entries.iter().find(|e| e.path == path && e.modified == modified && e.error.is_none()) {
                 entries.push(known.clone());
                 continue;
             }

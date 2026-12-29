@@ -278,14 +278,23 @@ impl Desk {
 
         // The plugins' files. The lists are copied first: a callback may well
         // register or unregister something.
+        //
+        // A file with nothing to read may still have something for its plugin: the
+        // X libraries read events ahead while they wait for an answer from the
+        // server, and keep them in a queue of their own that cannot be seen from
+        // here. A plugin that was sent its first "draw yourself" while it was
+        // setting its window up would wait for ever, with a black window. So the
+        // files that cannot block (as the X connections are) are handed over every
+        // time; the others only when they have something, as a plugin may well
+        // sit down and read from them.
         let files: Vec<(ComPtr<IEventHandler>, FileDescriptor)> = self.run.borrow().files.clone();
         if !files.is_empty() {
             let mut polled: Vec<libc::pollfd> = files.iter().map(|(_, fd)| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 }).collect();
-            if unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, 0) } > 0 {
-                for ((handler, fd), p) in files.iter().zip(&polled) {
-                    if p.revents != 0 {
-                        unsafe { handler.onFDIsSet(*fd) };
-                    }
+            unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, 0) };
+            for ((handler, fd), p) in files.iter().zip(&polled) {
+                let flags = unsafe { libc::fcntl(*fd, libc::F_GETFL) };
+                if p.revents != 0 || (flags != -1 && flags & libc::O_NONBLOCK != 0) {
+                    unsafe { handler.onFDIsSet(*fd) };
                 }
             }
         }

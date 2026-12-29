@@ -62,6 +62,27 @@ pub fn binary_of(bundle: &Path) -> Result<PathBuf> {
     objects.into_iter().next().with_context(|| format!("{} has no binary", bundle.display()))
 }
 
+/// Whether a bundle was built for Windows only: a single file that is a Windows
+/// library, or a folder with a Windows binary and none for Linux.
+pub fn is_windows(bundle: &Path) -> bool {
+    if bundle.is_file() {
+        use std::io::Read;
+        let mut magic = [0u8; 2];
+        return std::fs::File::open(bundle).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"MZ";
+    }
+    let Ok(entries) = std::fs::read_dir(bundle.join("Contents")) else { return false };
+    let names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.iter().any(|n| n.ends_with("-win")) && !names.iter().any(|n| n.ends_with("-linux"))
+}
+
+/// Refuse a Windows bundle, saying what it is, before anything tries to load it.
+pub fn refuse_windows(bundle: &Path) -> Result<()> {
+    if is_windows(bundle) {
+        bail!("is a Windows plugin: it needs a bridge such as yabridge to run on Linux");
+    }
+    Ok(())
+}
+
 /// A loaded bundle. The library stays in the process for good: plugins leave threads
 /// and globals behind that do not survive being unloaded.
 pub struct Module {
@@ -74,6 +95,7 @@ impl Module {
     #[cfg(target_os = "linux")]
     pub fn load(bundle: &Path) -> Result<Module> {
         use libloading::os::unix::Library;
+        refuse_windows(bundle).with_context(|| bundle.display().to_string())?;
         let binary = binary_of(bundle)?;
         unsafe {
             let handle = Library::new(&binary).with_context(|| format!("loading {}", binary.display()))?.into_raw();
@@ -159,5 +181,22 @@ mod tests {
         assert_eq!(uid_from_hex(&hex), Some(uid));
         assert_eq!(uid_from_hex("nope"), None);
         assert_eq!(uid_from_hex(&"é".repeat(16)), None);
+    }
+
+    #[test]
+    fn windows_bundles_are_told_apart() {
+        let root = std::env::temp_dir().join(format!("cc-module-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["Win.vst3/Contents/x86_64-win", "Both.vst3/Contents/x86_64-win", "Both.vst3/Contents/x86_64-linux", "Empty.vst3"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("Dll.vst3"), b"MZ\x90\0rest").unwrap();
+        std::fs::write(root.join("Elf.vst3"), b"\x7fELFrest").unwrap();
+        for (name, windows) in [("Win", true), ("Dll", true), ("Both", false), ("Elf", false), ("Empty", false), ("Missing", false)] {
+            assert_eq!(is_windows(&root.join(name).with_extension("vst3")), windows, "{name}");
+        }
+        let err = refuse_windows(&root.join("Dll.vst3")).unwrap_err();
+        assert!(format!("{err:#}").contains("Windows plugin"), "{err:#}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
